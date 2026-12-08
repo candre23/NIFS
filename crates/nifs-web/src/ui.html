@@ -1,0 +1,2338 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="X-Clacks-Overhead" content="GNU Terry Pratchett, Patrick Stewart, Sally Andre, Charlie Andre" />
+<title>NIFS</title>
+<style>
+  :root {
+    --bg: #0f141c; --panel: #171f2b; --border: #283447; --text: #e6edf3; --muted: #8b9bb4;
+    --data: #3b82f6; --parity: #a855f7; --reserve: #5b3a82; --other: #f59e0b; --free: #243042;
+    --ok: #22c55e; --warn: #f59e0b; --crit: #ef4444; --accent: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 22px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  .tabs { display: flex; gap: 6px; padding: 10px 22px 0; border-bottom: 1px solid var(--border); background: #131a24; }
+  .tab { padding: 8px 14px; cursor: pointer; border-radius: 6px 6px 0 0; color: var(--muted); font-weight: 500; border: 1px solid transparent; border-bottom: none; }
+  .tab.active { background: var(--bg); color: var(--text); border-color: var(--border); }
+  main { padding: 18px 22px; max-width: 1440px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .kpi-val { font-size: 20px; font-weight: 600; margin-top: 4px; }
+  .tip { color: var(--accent); cursor: help; font-size: 12px; font-weight: 500; margin-left: 4px; opacity: 0.9; }
+  .tip:hover { opacity: 1; }
+  .card-hdr { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 10px; }
+  .card-hdr h3 { margin: 0; }
+  .bar-wrap { width: 100%; height: 22px; background: var(--free); border-radius: 5px; overflow: hidden; display: flex; border: 1px solid var(--border); }
+  .bar-wrap.sm { height: 14px; min-width: 180px; }
+  .seg-data { background: var(--data); height: 100%; }
+  .seg-parity { background: var(--parity); height: 100%; }
+  .seg-reserve { background: var(--reserve); height: 100%; }
+  .seg-other { background: var(--other); height: 100%; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .b-ok { background: rgba(34,197,94,0.18); color: var(--ok); }
+  .b-warn { background: rgba(245,158,11,0.18); color: var(--warn); }
+  .b-crit { background: rgba(239,68,68,0.2); color: var(--crit); }
+  .b-muted { background: rgba(139,155,180,0.16); color: var(--muted); }
+  button { background: #233044; color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-weight: 500; }
+  button:hover { background: #2d3d57; border-color: #3f5578; }
+  button.primary { background: #2563eb; border-color: #3b82f6; }
+  button.primary:hover { background: #1d4ed8; }
+  button.danger { background: #7f1d1d; border-color: #ef4444; }
+  button.danger:hover { background: #991b1b; }
+  button.sm { padding: 3px 8px; font-size: 11px; }
+  input, select, textarea { background: #0d1219; color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 6px 9px; font-size: 13px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); }
+  .section { margin-bottom: 18px; }
+  .hidden { display: none !important; }
+  #busy-bar { display:none; padding: 10px 22px; background: #1e3a5f; border-bottom: 1px solid var(--accent); color: #e0f2fe; font-weight: 500; align-items: center; gap: 10px; }
+  #busy-bar.show { display: flex; }
+  .spin { width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.3); border-top-color: #fff; border-radius: 50%; animation: sp 0.7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  #toast { position: fixed; bottom: 18px; right: 18px; max-width: 520px; padding: 12px 16px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); box-shadow: 0 8px 24px rgba(0,0,0,0.45); display: none; z-index: 99; }
+  #toast.ok { border-color: var(--ok); }
+  #toast.err { border-color: var(--crit); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.68); display: flex; align-items: center; justify-content: center; z-index: 200; padding: 16px; }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; max-width: 680px; width: 100%; max-height: 88vh; overflow-y: auto; padding: 18px 20px; box-shadow: 0 16px 40px rgba(0,0,0,0.6); }
+  .kv-grid { display: grid; grid-template-columns: 180px 1fr; gap: 6px 12px; font-size: 13px; margin: 10px 0 16px; }
+  .kv-k { color: var(--muted); }
+  .kv-v { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+  .subhead { font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 4px; margin: 14px 0 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>NIFS</h1>
+    <div class="meta" id="hdr-meta">Loading...</div>
+  </div>
+</header>
+
+<div id="busy-bar"><span class="spin"></span><span id="busy-text">Working...</span></div>
+<div class="tabs" id="nav-tabs">
+  <div class="tab active" data-tab="overview" onclick="switchTab('overview')">Overview &amp; Disks</div>
+  <div class="tab" data-tab="ops" onclick="switchTab('ops')">Maintenance</div>
+  <div class="tab" data-tab="volumes" onclick="switchTab('volumes')">Virtual Volumes</div>
+  <div class="tab" data-tab="events" onclick="switchTab('events')">Events <span id="alert-badge" class="badge b-muted">0</span></div>
+  <div class="tab" data-tab="settings" onclick="switchTab('settings')">Settings</div>
+</div>
+
+<main>
+  <!-- LIVE CANCELLABLE SCANNER PROGRESS BANNER -->
+  <div id="scan-card" class="card section hidden" style="border-color: var(--accent);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+      <div>
+        <strong id="scan-title">Scanning...</strong>
+        <span id="scan-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+      </div>
+      <button id="scan-cancel-btn" class="danger sm" onclick="cancelScan()">Cancel Scan</button>
+    </div>
+    <div class="bar-wrap"><div id="scan-bar-fill" class="seg-data" style="width:0%; transition:width 0.3s;"></div></div>
+  </div>
+
+  <!-- LIVE CANCELLABLE PARITY SYNC PROGRESS BANNER -->
+  <div id="sync-card" class="card section hidden" style="border-color: var(--parity);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+      <div>
+        <strong id="sync-title">Syncing parity...</strong>
+        <span id="sync-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+      </div>
+      <div class="row">
+        <span id="sync-badge" class="badge b-warn">Running</span>
+        <button id="sync-cancel-btn" class="danger sm" onclick="cancelSync()">Cancel Sync</button>
+        <button id="sync-dismiss-btn" class="sm hidden" onclick="dismissBanner('sync')">Dismiss</button>
+      </div>
+    </div>
+    <div class="bar-wrap"><div id="sync-bar-fill" style="background:var(--parity); height:100%; width:0%; transition:width 0.3s;"></div></div>
+  </div>
+
+  <!-- LIVE CANCELLABLE RECOVERY PROGRESS BANNER -->
+  <div id="recover-card" class="card section hidden" style="border-color: var(--ok);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+      <div>
+        <strong id="recover-title">Recovering disk...</strong>
+        <span id="recover-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+      </div>
+      <div class="row">
+        <button id="recover-cancel-btn" class="danger sm" onclick="cancelRecover()">Cancel Recovery</button>
+        <button id="recover-dismiss-btn" class="sm hidden" onclick="dismissBanner('recover')">Dismiss</button>
+      </div>
+    </div>
+    <div class="bar-wrap"><div id="recover-bar-fill" style="background:var(--ok); height:100%; width:0%; transition:width 0.3s;"></div></div>
+  </div>
+
+  <!-- LIVE CANCELLABLE SCRUB PROGRESS BANNER -->
+  <div id="scrub-card" class="card section hidden" style="border-color: var(--data);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+      <div>
+        <strong id="scrub-title">Scrubbing...</strong>
+        <span id="scrub-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+      </div>
+      <div class="row">
+        <button id="scrub-cancel-btn" class="danger sm" onclick="cancelScrub()">Cancel Scrub</button>
+        <button id="scrub-dismiss-btn" class="sm hidden" onclick="dismissBanner('scrub')">Dismiss</button>
+      </div>
+    </div>
+    <div class="bar-wrap"><div id="scrub-bar-fill" style="background:var(--data); height:100%; width:0%; transition:width 0.3s;"></div></div>
+  </div>
+
+  <!-- LIVE CANCELLABLE DEDUPLICATION PROGRESS BANNER -->
+  <div id="dedupe-card" class="card section hidden" style="border-color: var(--warn);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+      <div>
+        <strong id="dedupe-title">Deduplicating...</strong>
+        <span id="dedupe-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+      </div>
+      <div class="row">
+        <button id="dedupe-cancel-btn" class="danger sm" onclick="cancelDedupe()">Cancel Dedupe</button>
+        <button id="dedupe-dismiss-btn" class="sm hidden" onclick="dismissBanner('dedupe')">Dismiss</button>
+      </div>
+    </div>
+    <div class="bar-wrap"><div id="dedupe-bar-fill" style="background:var(--warn); height:100%; width:0%; transition:width 0.3s;"></div></div>
+  </div>
+
+  <!-- LIVE CANCELLABLE REBALANCE PROGRESS BANNER -->
+  <div id="rebalance-card" class="card section hidden" style="border-color: var(--accent);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+      <div>
+        <strong id="rebalance-title">Rebalancing pool...</strong>
+        <span id="rebalance-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+      </div>
+      <div class="row">
+        <button id="rebalance-cancel-btn" class="danger sm" onclick="cancelRebalance()">Cancel Rebalance</button>
+        <button id="rebalance-dismiss-btn" class="sm hidden" onclick="dismissBanner('rebalance')">Dismiss</button>
+      </div>
+    </div>
+    <div class="bar-wrap"><div id="rebalance-bar-fill" style="background:var(--accent); height:100%; width:0%; transition:width 0.3s;"></div></div>
+  </div>
+
+  <!-- FIRST-RUN WIZARD (when DB doesn't exist yet) -->
+  <div id="view-wizard" class="card hidden" style="max-width:680px; margin:24px auto;">
+    <h2 style="margin-top:0;">Create New NIFS</h2>
+    <p style="color:var(--muted);">No pool database exists yet at <span id="wiz-db" class="mono"></span>. Configure your pool parameters below to get started.</p>
+    <div class="row" style="margin-bottom:12px;">
+      <div class="field"><label title="Friendly display name for this pool.">Pool Name</label><input id="w-name" value="main" /></div>
+      <div class="field"><label title="Maximum number of data disks per parity stripe. Automatically scales down to (active disks - P) on smaller pools and widens as you add drives. 16 is a good general default; 20-24 works well for 30+ drive arrays.">Data Shards (K) <span class="tip">ⓘ</span></label><input id="w-k" type="number" value="16" min="1" max="128" style="width:90px;" /></div>
+      <div class="field"><label title="Number of simultaneous disk failures the pool can survive per stripe. Set 0 for pure pooling without parity, 1 for single parity, 2 for dual parity, etc. Can be changed later in Maintenance.">Parity Level (P) <span class="tip">ⓘ</span></label><input id="w-p" type="number" value="2" min="0" max="16" style="width:120px;" /></div>
+    </div>
+    <div class="row" style="margin-bottom:16px;">
+      <div class="field"><label title="Logical size of each data and .poolpar parity chunk (default 32768 MiB = 32 GiB). Larger chunks mean fewer files and less metadata; smaller chunks give finer rebalancing granularity.">Chunk Size (MiB) <span class="tip">ⓘ</span></label><input id="w-chunk" type="number" value="32768" style="width:120px;" /></div>
+      <div class="field"><label title="BLAKE3 hash and Reed-Solomon alignment block size (default 1024 KiB = 1 MiB). Smaller blocks increase SQLite DB size; 1 MiB is optimal for multi-TB media/archive pools.">Block Size (KiB) <span class="tip">ⓘ</span></label><input id="w-block" type="number" value="1024" style="width:110px;" /></div>
+      <div class="field"><label title="Allocator fill ceiling per disk (default 92%). New writes stop targeting a disk once it reaches this percentage, leaving breathing room for filesystem metadata and parity.">Max Fill % <span class="tip">ⓘ</span></label><input id="w-fill" type="number" value="92" min="50" max="99" style="width:110px;" /></div>
+    </div>
+    <button class="primary" onclick="initPool()">Initialize Pool</button>
+  </div>
+
+  <!-- TAB 1: OVERVIEW & DISKS -->
+  <div id="tab-overview" class="tab-view hidden">
+    <div class="grid" id="kpi-grid"></div>
+
+    <!-- MOUNT / DRIVE LETTER BAR -->
+    <div class="card section">
+      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:16px; align-items:start;">
+        <!-- LEFT: ADD A NEW MOUNT -->
+        <div>
+          <div style="margin-bottom:8px;">
+            <strong>Add Mount</strong>
+            <span class="tip" title="Mount the entire pool, a configured Virtual Volume, or a plain-text Custom Volume (.nifsmap) to an unused drive letter or an empty directory.">ⓘ</span>
+          </div>
+          <div class="row" style="align-items:flex-end;">
+            <div id="m-letter-wrap" class="field"><label title="Choose an available drive letter or 'Empty Folder...' to mount into a directory.">Mount Target</label><select id="m-letter" onchange="onMountTargetChange()" style="width:130px;"></select></div>
+            <div id="m-path-wrap" class="field hidden">
+              <label title="Empty directory path where the virtual filesystem will be mounted.">Empty Folder Path</label>
+              <div class="row" style="gap:6px;">
+                <input id="m-path" value="/mnt/nifs" placeholder="C:\mounts\nifs or /mnt/nifs" style="width:190px;" />
+                <button id="m-path-browse" class="sm" type="button" onclick="pickMountFolder()">Browse...</button>
+              </div>
+            </div>
+            <div class="field"><label title="Mount the whole pool ('default'), a Virtual Volume, or a Custom Volume subset defined by a .nifsmap text file.">Volume</label><select id="m-vol" onchange="onMountVolumeChange()" style="min-width:165px;"></select></div>
+            <div id="m-custom-wrap" class="field hidden">
+              <label title="Plain-text .nifsmap file specifying included folders and !excluded subfolders.">Custom Volume Config</label>
+              <div class="row" style="gap:6px;">
+                <input id="m-custom-path" placeholder="C:\nifs\media.nifsmap" style="width:195px;" />
+                <button class="sm" type="button" onclick="pickCustomVolumeFile()">Browse...</button>
+              </div>
+            </div>
+            <label style="display:flex; align-items:center; gap:6px; padding-bottom:6px;" title="Prevent any writes, renames, or deletes through this mount point."><input id="m-ro" type="checkbox" /> Read-Only</label>
+            <button class="primary" onclick="mountDrive()">Mount</button>
+          </div>
+        </div>
+
+        <!-- RIGHT: ACTIVE MOUNTS & LIVE WRITE ALLOCATION -->
+        <div style="border-left:1px solid var(--border); padding-left:16px;">
+          <div style="margin-bottom:8px;">
+            <strong>Active Mounts</strong>
+            <span class="tip" title="Currently mounted pool drives and the live write-placement policy used for new files written to any active mount.">ⓘ</span>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:10px;">
+            <div id="active-mounts-list" class="row"></div>
+            <div class="field" style="margin:0;">
+              <label title="Controls which physical disk receives newly created files on all active mounts immediately without unmounting. Most Free Space picks the disk with the most available bytes; Lowest Fill % balances utilization % across mixed disk sizes; Round Robin rotates across disks; Chunk-Batched (Minimize Sync) fills one full chunk (e.g. 32 GiB) on the disk with the most free space before rotating to the next drive — balancing capacity across drives while keeping new writes in fewer parity stripes.">Write Scheme (Live) <span class="tip">ⓘ</span></label>
+              <select id="m-policy" onchange="setPoolPlacement(this.value)" style="min-width:175px;">
+                <option value="MOST_FREE">Most Free Space</option>
+                <option value="LOWEST_FILL">Lowest Fill %</option>
+                <option value="ROUND_ROBIN">Round Robin</option>
+                <option value="CHUNK_BATCH">Chunk-Batched (Minimize Sync)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card section">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong>Whole-Pool Utilization</strong>
+        <div class="row">
+          <span id="pool-bar-summary" class="mono" style="color:var(--muted);"></span>
+          <button class="primary sm" onclick="postAction('/api/actions/sync', {})">Sync Now</button>
+        </div>
+      </div>
+      <div class="bar-wrap" id="pool-bar"></div>
+      <div class="legend" id="pool-legend"></div>
+      <div id="dup-notice" class="hidden" style="margin-top:10px; padding:8px 12px; border-radius:6px; background:rgba(210,153,34,0.12); border:1px solid var(--warn); display:flex; justify-content:space-between; align-items:center; gap:10px;">
+        <span id="dup-notice-text" style="font-size:12px;"></span>
+        <button class="sm" onclick="switchTab('ops')">Open Deduplicator</button>
+      </div>
+    </div>
+
+    <div class="card section">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong>Physical Disks (<span id="disk-count">0</span>)</strong>
+        <button class="primary sm" onclick="toggleAddDisk()">+ Add Disk</button>
+      </div>
+
+      <div id="add-disk-box" class="hidden" style="padding:14px; margin-bottom:14px; background:#111722; border:1px solid var(--border); border-radius:6px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <strong>Discovered System Disks &amp; Mount Points</strong>
+          <button class="sm" onclick="loadSystemDisks()">Rescan System Disks</button>
+        </div>
+        <div id="sys-disks-wrap" style="margin-bottom:14px; color:var(--muted);">Click "Rescan System Disks" to list available drives...</div>
+
+        <details>
+          <summary style="cursor:pointer; color:var(--accent); font-size:12px; margin-bottom:8px;">Advanced: Add a Custom Folder Path (useful for testing)</summary>
+          <div class="row" style="margin-top:8px;">
+            <div class="field"><label>Disk Name</label><input id="ad-name" placeholder="Disk1" /></div>
+            <div class="field" style="flex:1; min-width:220px;"><label>Mount / Folder Path</label><input id="ad-mount" placeholder="C:\array\Disk1" style="width:100%;" /></div>
+            <div class="field"><label>Data Subdir (blank = auto PoolPart.*)</label><input id="ad-root" placeholder="auto-detect" /></div>
+            <div class="field"><label>OS Device (optional SMART)</label><input id="ad-dev" placeholder="\\.\PhysicalDrive0" /></div>
+            <div class="field"><label>Max Fill %</label><input id="ad-fill" type="number" value="92" style="width:80px;" /></div>
+            <button class="primary" onclick="addDisk()">Add Custom Path</button>
+          </div>
+        </details>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Disk</th>
+              <th>State</th>
+              <th>Utilization (Data / .poolpar / Other / Free)</th>
+              <th>Chunks</th>
+              <th>Health &amp; Scan Status</th>
+              <th>Last Scanned / Age</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="disk-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 2: MAINTENANCE -->
+  <div id="tab-ops" class="tab-view hidden">
+    <!-- FULL DISK HEALTH & 30-DAY SCRUB COVERAGE CHART -->
+    <div class="card section">
+      <div class="card-hdr">
+        <h3>Disk Health &amp; 30-Day Scrub Coverage <span class="tip" title="Background surface scans and BLAKE3 scrubs wait for per-disk read/write idle and pause automatically whenever a disk is accessed. Heavily used disks may occasionally trail their 30-day scan or scrub quota.">ⓘ</span></h3>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Disk</th>
+              <th style="min-width:190px;" title="Percentage of parity stripes touching this disk that have been BLAKE3-verified within the last 30 days.">% Scrubbed (Last 30d)</th>
+              <th title="Elapsed time since this disk last completed a raw surface read scan (SSDs skip routine surface scans by default).">Days Since Surface Scan</th>
+              <th title="Live drive temperature polled when idle (never wakes sleeping HDDs; pauses during parity sync).">Temp</th>
+              <th title="Latest S.M.A.R.T. health assessment and reallocated/pending sector counts.">SMART Status</th>
+              <th title="Cumulative drive power-on age reported by S.M.A.R.T.">Power-On Time</th>
+              <th title="Live read/write idle state tracked across mounted volumes.">I/O State</th>
+            </tr>
+          </thead>
+          <tbody id="maint-disk-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- BACKGROUND MAINTENANCE SCHEDULE & IDLE SETTINGS -->
+    <div class="card section">
+      <div class="card-hdr">
+        <h3>Background Maintenance Schedule &amp; Idle Policy <span class="tip" title="Background scans, scrubs, and SMART/temperature polls pause automatically during active parity syncs (preventing SAS/SATA NCQ resets under heavy write load) and never wake sleeping HDDs.">ⓘ</span></h3>
+      </div>
+      <div class="row">
+        <div class="field"><label title="Target interval in days between full raw-surface read scans of each spinning HDD.">Surface Scan Freq (days)</label><input id="mc-scan-days" type="number" min="1" max="365" value="30" style="width:110px;" /></div>
+        <div class="field"><label title="Maximum number of disks allowed to run raw surface scans simultaneously to limit HBA and power-supply load.">Max Simultaneous Scans</label><input id="mc-max-scans" type="number" min="1" max="32" value="2" style="width:110px;" /></div>
+        <div class="field"><label title="How often (in hours) to poll S.M.A.R.T. health on awake drives when no parity sync is running.">SMART Check Freq (hrs)</label><input id="mc-smart-hrs" type="number" min="1" max="168" value="4" style="width:110px;" /></div>
+        <div class="field"><label title="Percentage of clean stripes verified per daily rolling BLAKE3 scrub (3.5% covers 100% of the pool roughly every 30 days).">Daily Scrub Quota (%)</label><input id="mc-scrub-pct" type="number" step="0.5" min="0.1" max="100" value="3.5" style="width:110px;" /></div>
+        <div class="field"><label title="Minutes a disk must have zero read/write activity before a background scan or scrub starts or resumes on it (0 = no idle wait).">Disk Idle Wait (min)</label><input id="mc-idle-min" type="number" min="0" max="240" value="5" style="width:110px;" /></div>
+        <button class="primary" onclick="saveMaintenanceSchedule()">Save Schedule</button>
+      </div>
+    </div>
+
+    <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));">
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Parity Sync</h3>
+          <span class="tip" title="Scans all active disks for new, modified, or deleted files, packs new data into optimal stripes, computes .poolpar Reed-Solomon parity, and updates database backups. Pause Sync pauses an active sync in place (or blocks new syncs) until the selected timer expires or you click Resume Sync. Reset Parity deletes all .poolpar files and clears stripe metadata without touching user files.">ⓘ</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button class="primary" onclick="postAction('/api/actions/sync', {})" title="Scan for changes and compute parity for all dirty stripes.">Run Sync Now</button>
+          <button class="danger" onclick="resetParity()" title="Delete all .poolpar files and clear stripe metadata so the next sync rebuilds parity cleanly from scratch. Never touches user files.">Reset Parity</button>
+        </div>
+        <div class="row" style="align-items:center;">
+          <select id="op-sync-pause-dur" style="min-width:155px;" title="Duration to pause an active sync or prevent new syncs from starting.">
+            <option value="30">30 min</option>
+            <option value="60" selected>1 hr</option>
+            <option value="180">3 hr</option>
+            <option value="360">6 hr</option>
+            <option value="720">12 hr</option>
+            <option value="1440">24 hr</option>
+            <option value="0">Until manually resumed</option>
+          </select>
+          <button id="op-sync-pause-btn" type="button" onclick="pauseSync()" title="Pause an active sync (or block new syncs) for the selected timeframe.">Pause Sync</button>
+          <button id="op-sync-resume-btn" class="primary hidden" type="button" onclick="resumeSync()" title="Lift the active pause and resume parity syncing.">Resume Sync</button>
+        </div>
+        <div id="op-sync-pause-status" class="hidden" style="color:var(--warn); font-size:12px; margin-top:8px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Rolling Scrub</h3>
+          <span class="tip" title="Reads data and .poolpar blocks on clean stripes (oldest-scrubbed first) and verifies every 1 MiB block against its stored BLAKE3 hash to detect silent bit-rot.">ⓘ</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="field"><label title="Percentage of clean stripes to verify in this run (leave blank for 100%).">Pool % to Scrub</label><input id="op-scrub-pct" type="number" value="5" placeholder="100" style="width:110px;" /></div>
+          <label style="display:flex; align-items:center; gap:6px; padding-bottom:6px;" title="Automatically reconstruct and repair any corrupt data or parity block from Reed-Solomon parity if a BLAKE3 mismatch is found."><input id="op-scrub-heal" type="checkbox" checked /> Auto-Heal</label>
+        </div>
+        <button class="primary" onclick="runScrub()">Run Scrub</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Zero-Recalc Rebalance</h3>
+          <span class="tip" title="Moves whole .poolpar parity files and data chunks from fuller drives onto emptier drives to even out utilization — with zero parity recalculation.">ⓘ</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="field"><label title="Maximum number of chunk moves to perform in this rebalance pass.">Max Moves</label><input id="op-reb-moves" type="number" value="50" style="width:90px;" /></div>
+          <div class="field"><label title="Stop rebalancing once the difference between the fullest and emptiest disk is within this percentage.">Target Spread %</label><input id="op-reb-spread" type="number" value="5" style="width:90px;" /></div>
+        </div>
+        <button class="primary" onclick="runRebalance()">Rebalance Pool</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Disk Health Scanner</h3>
+          <span class="tip" title="Runs an on-demand S.M.A.R.T. health check and optional raw surface read scan across active disks (standby-safe unless forced).">ⓘ</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label style="display:flex; align-items:center; gap:6px;" title="Run a raw surface read scan even on disks scanned within the last 30 days (including SSDs)."><input id="op-scan-force" type="checkbox" /> Force Surface Scan</label>
+          <label style="display:flex; align-items:center; gap:6px;" title="Automatically evacuate all data and parity chunks off any disk that reports CRITICAL SMART health or unreadable surface sectors."><input id="op-scan-evac" type="checkbox" checked /> Auto-Evacuate Critical</label>
+        </div>
+        <button class="primary" onclick="runScanner()">Run Scanner</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Redundancy Level (P)</h3>
+          <span class="tip" title="Adjust global parity redundancy up or down. Set P=0 to disable parity completely (pure pooling + health monitoring), or P>=1 for distributed .poolpar redundancy. Raising P only computes the new parity shard(s); lowering P deletes excess .poolpar files with zero recalculation.">ⓘ</span>
+        </div>
+        <div class="row">
+          <div class="field"><label title="Number of simultaneous disk failures tolerated per stripe (0 = no parity, 1 = single, 2 = dual, up to 16).">Target Redundancy (P)</label><input id="op-new-p" type="number" value="2" min="0" max="16" style="width:90px;" /></div>
+          <button class="primary" onclick="setParityLevel()">Apply Redundancy</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Recover Failed Disk</h3>
+          <span class="tip" title="Reconstructs all files (and parity, when recovering into the pool) from a missing or failed disk using Reed-Solomon parity. Recovering into the pool auto-retires the failed disk to prevent duplicates.">ⓘ</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="field" style="min-width:170px;"><label title="Select the missing, offline, or failed disk to reconstruct from parity.">Disk to Recover</label><select id="op-rec-disk" style="width:100%;"></select></div>
+          <div class="field" style="min-width:210px;"><label title="Write reconstructed files directly onto remaining healthy pool drives (recommended), or export data files to an external folder.">Recovery Target</label>
+            <select id="op-rec-mode" onchange="toggleRecoverMode()" style="width:100%;">
+              <option value="into_pool" selected>Directly into remaining pool disks</option>
+              <option value="external">External folder (data files only)</option>
+            </select>
+          </div>
+          <div id="op-rec-dest-wrap" class="field hidden" style="flex:1; min-width:200px;"><label>External Destination Folder</label>
+            <div style="display:flex; gap:6px;">
+              <input id="op-rec-dest" placeholder="Select a destination folder..." style="flex:1;" />
+              <button type="button" onclick="pickRecoveryFolder()">Browse...</button>
+            </div>
+          </div>
+        </div>
+        <button class="primary" onclick="recoverDisk()">Reconstruct Disk</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Duplicate File Cleaner</h3>
+          <span class="tip" title="Finds files at the exact same relative path across 2+ pool disks and verifies them byte-for-byte with BLAKE3 before removing duplicates. Conflicting files (same path, different content) are never deleted.">ⓘ</span>
+        </div>
+        <p id="dedupe-summary" style="color:var(--muted); margin-top:0; font-size:12px;">Checking for duplicate file paths across disks...</p>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="field" style="min-width:210px;"><label title="When exact duplicate files are found on multiple disks, choose which copy to keep.">Which Copy to Keep</label>
+            <select id="op-dedupe-policy" onchange="toggleDedupeDisk()" style="width:100%;">
+              <option value="MOST_FREE" selected>Disk with Most Free Space</option>
+              <option value="NEWEST">Newest Modified File</option>
+              <option value="PREFER_DISK">Prefer a Specific Disk</option>
+            </select>
+          </div>
+          <div id="op-dedupe-disk-wrap" class="field hidden" style="min-width:160px;"><label>Preferred Disk</label>
+            <select id="op-dedupe-disk" style="width:100%;"></select>
+          </div>
+        </div>
+        <div class="row">
+          <button onclick="runDedupe(true)" title="Hash and verify duplicates without deleting anything.">Verify Only (Dry Run)</button>
+          <button class="primary" onclick="runDedupe(false)" title="Verify byte-for-byte with BLAKE3 and delete exact extra copies.">Remove Exact Duplicates</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Auto-Sync Schedule</h3>
+          <span class="tip" title="Choose when NIFS automatically runs a parity sync after new writes. Regardless of scheme, NIFS never runs a sync if no writes have occurred. For Daily and Time Increment, if no writes occurred when the schedule arrives, it skips and waits until the next day or next full interval.">ⓘ</span>
+        </div>
+        <div class="field" style="margin-bottom:8px;">
+          <label title="On Inactivity: sync after write-idle minutes. Every X GiB Written or Daily: sync once X GiB has been written since the last sync (after a 5-minute write-idle settle window so active copies finish first), or catch up once daily at the chosen time if any smaller writes occurred. Daily: once per day at local time. Time Increment: fixed hours/minutes after last sync completes. Manual Only: disable automatic syncs.">Scheme</label>
+          <select id="as-scheme" onchange="onAutoSyncSchemeChanged()" style="width:100%;">
+            <option value="INACTIVITY">On Inactivity (write-idle)</option>
+            <option value="THRESHOLD_OR_DAILY">Every X GiB Written or Daily</option>
+            <option value="DAILY">Daily (scheduled time)</option>
+            <option value="INTERVAL">Time Increment (after sync)</option>
+            <option value="MANUAL">Manual Only (disabled)</option>
+          </select>
+        </div>
+        <div id="as-opt-inactivity" class="field" style="margin-bottom:10px;">
+          <label title="Minutes of zero write activity required before auto-sync starts (reads never reset this timer).">Write-Idle Minutes</label>
+          <input id="as-inact-min" type="number" min="0" max="1440" value="15" style="width:110px;" oninput="autoSyncDirty = true" />
+        </div>
+        <div id="as-opt-threshold" class="field hidden" style="margin-bottom:10px;">
+          <label title="Start a sync once this many GiB have been written since the last sync (smaller writes wait for the daily catch-up time).">Write Threshold (GiB)</label>
+          <input id="as-thresh-gib" type="number" min="1" max="100000" value="20" style="width:110px;" oninput="autoSyncDirty = true" />
+        </div>
+        <div id="as-opt-daily" class="field hidden" style="margin-bottom:10px;">
+          <label title="Local wall-clock time to check for writes and run the daily parity sync.">Daily Sync Time (Local)</label>
+          <input id="as-daily-time" type="time" value="03:00" style="width:130px;" oninput="autoSyncDirty = true" />
+        </div>
+        <div id="as-opt-interval" class="row hidden" style="gap:8px; margin:0 0 10px 0;">
+          <div class="field">
+            <label title="Hours to wait after the previous sync finishes before syncing again.">Hours</label>
+            <input id="as-int-hrs" type="number" min="0" max="720" value="6" style="width:80px;" oninput="autoSyncDirty = true" />
+          </div>
+          <div class="field">
+            <label title="Additional minutes to wait after the previous sync finishes.">Minutes</label>
+            <input id="as-int-min" type="number" min="0" max="59" value="0" style="width:80px;" oninput="autoSyncDirty = true" />
+          </div>
+        </div>
+        <button class="primary" type="button" onclick="saveAutoSyncConfig()">Save Schedule</button>
+      </div>
+
+      <div class="card" style="grid-column: 1 / -1;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <h3 style="margin:0;">Custom Volume Manager <span class="tip" title="View, export, edit, or re-upload plain-text .nifsmap configs for active custom subset volumes and apply changes live without unmounting.">ⓘ</span></h3>
+          <div class="row">
+            <select id="cvm-mount-sel" onchange="onCustomVolumeSelect()" style="min-width:210px;"></select>
+            <button class="sm" type="button" onclick="exportCustomVolumeConfig()" title="Download the active mount's .nifsmap config file.">Export .nifsmap</button>
+            <label class="sm" style="display:inline-flex; align-items:center; cursor:pointer; background:#21262d; border:1px solid var(--border); border-radius:6px; padding:4px 9px; font-size:12px;" title="Load a .nifsmap text file into the editor below.">
+              Upload File...
+              <input id="cvm-file-input" type="file" accept=".nifsmap,.txt,.conf" style="display:none;" onchange="loadCustomVolumeFile(this)" />
+            </label>
+            <button class="primary sm" type="button" onclick="applyCustomVolumeConfig()" title="Apply the edited .nifsmap rules to the live mounted drive immediately without unmounting.">Apply Live (No Unmount)</button>
+          </div>
+        </div>
+        <div id="cvm-empty" style="color:var(--muted); font-size:12px;">No custom volumes are currently mounted.</div>
+        <textarea id="cvm-editor" rows="7" class="hidden" style="width:100%; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px;" placeholder="Movies = Media/Movies&#10;TV = Media/TV Shows&#10;!Media/TV Shows/Excluded Folder"></textarea>
+      </div>
+
+      <div class="card" style="grid-column: 1 / -1;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+          <h3 style="margin:0;">
+            Database Backup Copies
+            <span class="tip" title="Automatically updates redundant copies of nifs-backup.db (one at a time) after every completed parity sync so you can still rebuild dead pool disks even if your OS drive fails simultaneously.&#10;&#10;Placement recommendation: Place each copy on a DIFFERENT physical disk from each other AND from the OS drive running NIFS, and keep backup folders OUTSIDE the pool data directory (e.g. C:\array\Disk1\NIFSBackup, not inside PoolPart.* or NIFSData).">ⓘ</span>
+          </h3>
+          <div class="row" style="align-items:flex-end;">
+            <div class="field">
+              <label title="Defaults to redundancy level + 1 (e.g. 3 copies for P=2). Set to 0 to disable automatic DB backups.">Backup Copies <span id="dbb-default-hint" style="color:var(--muted); font-weight:400;"></span></label>
+              <input id="dbb-copies" type="number" min="0" max="16" value="3" style="width:85px;" oninput="onDbBackupCountChanged()" />
+            </div>
+            <label style="display:flex; align-items:center; gap:6px; font-size:12px; padding-bottom:6px; cursor:pointer;" title="Unchecked (recommended): writes a fast, self-contained recovery DB (~10-100 MiB) containing 100% of the map needed for full parity rebuilds while omitting the multi-GB BLAKE3 scrub hash table. Checked: copies the full DB including all BLAKE3 hashes.">
+              <input id="dbb-full" type="checkbox" onchange="dbBackupDirty = true" />
+              Full DB (incl. scrub hashes) <span class="tip">ⓘ</span>
+            </label>
+            <button class="primary sm" type="button" onclick="saveDbBackupConfig()">Save Backup Settings</button>
+            <button class="sm" type="button" onclick="runDbBackupNow()" title="Immediately update all configured backup copies sequentially.">Backup Now</button>
+          </div>
+        </div>
+
+        <div id="dbb-pickers" style="display:flex; flex-direction:column; gap:8px; margin-bottom:10px;"></div>
+        <div id="dbb-status" style="color:var(--muted); font-size:12px; margin-bottom:12px;"></div>
+
+        <div style="border-top:1px solid var(--border); padding-top:10px; display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
+          <strong style="font-size:13px;">Restore from Backup <span class="tip" title="Validates and restores a nifs-backup.db file directly into the active database. On a fresh OS install, you can also simply copy any nifs-backup.db to nifs.db before starting NIFS.">ⓘ</span></strong>
+          <input id="dbb-restore-path" placeholder="Path to nifs-backup.db..." style="flex:1; min-width:240px;" />
+          <button class="sm" type="button" onclick="pickDbRestoreFile()">Browse .db...</button>
+          <button class="danger sm" type="button" onclick="restoreDbFromBackup()">Restore Database</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: VIRTUAL VOLUMES -->
+  <div id="tab-volumes" class="tab-view hidden">
+    <div class="card section">
+      <div class="card-hdr">
+        <h3>Create Virtual Volume <span class="tip" title="Carve isolated virtual drives with optional quotas out of your shared pool — zero repartitioning or data movement.">ⓘ</span></h3>
+      </div>
+      <div class="row">
+        <div class="field"><label title="Unique name used when mounting this virtual volume.">Volume Name</label><input id="v-name" placeholder="backups" /></div>
+        <div class="field"><label title="Relative subdirectory inside the pool that acts as this volume's root (leave blank for the whole pool).">Subdir Prefix</label><input id="v-sub" placeholder="_volumes/backups" /></div>
+        <div class="field"><label title="Optional maximum size limit in GiB (leave blank for unbounded).">Quota GiB</label><input id="v-quota" type="number" placeholder="unbounded" style="width:130px;" /></div>
+        <div class="field"><label title="Write placement policy for new files created inside this volume.">Placement</label>
+          <select id="v-policy"><option value="MOST_FREE">Most Free Space</option><option value="LOWEST_FILL">Lowest Fill %</option><option value="ROUND_ROBIN">Round Robin</option><option value="CHUNK_BATCH">Chunk-Batched (Minimize Sync)</option></select>
+        </div>
+        <label style="display:flex; align-items:center; gap:6px; padding-bottom:6px;" title="Prevent writes, renames, or deletes through this volume."><input id="v-ro" type="checkbox" /> Read-Only</label>
+        <button class="primary" onclick="createVolume()">Create Volume</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">Configured Virtual Volumes</h3>
+      <table>
+        <thead><tr><th>Name</th><th>Subdir Prefix</th><th>Quota</th><th>Mode</th><th>Placement</th><th>Actions</th></tr></thead>
+        <tbody id="vol-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- TAB 4: UNIFIED EVENTS (ALERTS + LOGS) -->
+  <div id="tab-events" class="tab-view hidden">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
+        <h3 style="margin:0;">Events &amp; Alerts (<span id="log-count">0</span>) <span class="tip" title="Unified timeline of system alerts, parity syncs, backups, recoveries, scans, scrubs, mounts, and disk state changes. Severe events appear with an ALARM badge and Ack button.">ⓘ</span></h3>
+        <div class="row">
+          <div class="field"><label>Filter</label>
+            <select id="log-filter-lvl" onchange="renderLogs()">
+              <option value="ALL">All Events</option>
+              <option value="ALERTS">Alerts Only</option>
+              <option value="UNACK">Open Alerts Only</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR / CRITICAL</option>
+            </select>
+          </div>
+          <div class="field"><label>Category</label>
+            <select id="log-filter-cat" onchange="renderLogs()">
+              <option value="ALL">All Categories</option>
+              <option value="ALERT">ALERT</option>
+              <option value="BACKUP">BACKUP</option>
+              <option value="SYNC">SYNC</option>
+              <option value="RECOVER">RECOVER</option>
+              <option value="DEDUPE">DEDUPE</option>
+              <option value="DISK">DISK</option>
+              <option value="SCAN">SCAN</option>
+              <option value="SCRUB">SCRUB</option>
+              <option value="REBALANCE">REBALANCE</option>
+              <option value="PARITY">PARITY</option>
+              <option value="MOUNT">MOUNT</option>
+              <option value="POOL">POOL</option>
+            </select>
+          </div>
+          <div class="field"><label>Rollover Limit</label>
+            <div style="display:flex; gap:6px;">
+              <input id="log-max-input" type="number" min="10" max="50000" value="500" style="width:90px;" />
+              <button class="sm" onclick="saveLogRollover()">Save</button>
+            </div>
+          </div>
+          <button class="sm" onclick="postAction('/api/alerts/ack', {})">Acknowledge All Alerts</button>
+          <button class="primary sm" onclick="exportLogs()">Export Log</button>
+          <button class="danger sm" onclick="clearLogs()">Clear Logs</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:165px;">Time</th>
+              <th style="width:85px;">Level</th>
+              <th style="width:90px;">Category</th>
+              <th>Message</th>
+              <th style="width:155px;">Alarm</th>
+            </tr>
+          </thead>
+          <tbody id="log-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 5: SETTINGS -->
+  <div id="tab-settings" class="tab-view hidden">
+    <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); align-items:start;">
+      <div style="display:flex; flex-direction:column; gap:12px;">
+        <div class="card">
+          <div class="card-hdr">
+            <h3>Pool Settings</h3>
+            <span class="tip" title="Global allocator ceiling and relative top-level folder/file prefixes excluded from parity indexing.">ⓘ</span>
+          </div>
+          <div class="field" style="margin-bottom:12px;">
+            <label title="Default fill ceiling for newly added disks and allocator write placement (50-99%).">Default Max Fill %</label>
+            <input id="s-fill" type="number" min="50" max="99" style="width:120px;" />
+          </div>
+          <div class="field" style="margin-bottom:14px;">
+            <label title="Relative top-level names or prefixes (one per line) skipped during parity indexing.">Excluded Folder/File Prefixes</label>
+            <textarea id="s-excludes" rows="7" class="mono"></textarea>
+          </div>
+          <button class="primary" onclick="saveSettings()">Save Pool Settings</button>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top:0; margin-bottom:8px;">About NIFS</h3>
+          <p style="margin:0 0 8px 0; line-height:1.5;">
+            NIFS is free and unencumbered software released into the public domain under the Unlicense
+            <a href="https://unlicense.org" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">https://unlicense.org</a>
+          </p>
+          <p style="margin:0 0 8px 0; line-height:1.5;">
+            Source and documentation available at
+            <a href="https://github.com/candre23/NIFS" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">https://github.com/candre23/NIFS</a>
+          </p>
+          <p style="margin:0; color:var(--muted); font-size:13px;">
+            Copyleft 2026 ★ No Rights Reserved
+          </p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h3>Alert Notifications</h3>
+          <span class="tip" title="Send outbound alerts when a disk drops offline, fails SMART, or a parity sync/scrub/recovery fails. All channels are optional — leave blank to disable.">ⓘ</span>
+        </div>
+
+        <div class="field" style="margin-bottom:12px;">
+          <label title="Choose whether to notify only on CRITICAL events (sync failures, missing disks, failing SMART) or also on WARNING events.">Minimum Alert Severity</label>
+          <select id="n-min-sev" style="width:200px;">
+            <option value="CRITICAL">CRITICAL only</option>
+            <option value="WARNING">WARNING &amp; CRITICAL</option>
+          </select>
+        </div>
+
+        <div class="subhead">1. HTTP Webhook <span class="tip" title="Auto-formats payloads for Discord, ntfy.sh, or generic JSON webhooks (Slack, Gotify, Home Assistant, etc.).">ⓘ</span></div>
+        <div class="field" style="margin-bottom:12px;">
+          <label>Webhook URL</label>
+          <input id="n-webhook" placeholder="https://ntfy.sh/my-secret-nifs-topic" />
+        </div>
+
+        <div class="subhead">2. SMTP Email <span class="tip" title="Send email or email-to-SMS alerts directly via your own SMTP server (STARTTLS on port 587 or SSL on 465).">ⓘ</span></div>
+        <div class="row" style="margin-bottom:8px;">
+          <div class="field" style="flex:2; min-width:180px;"><label>SMTP Host</label><input id="n-smtp-host" placeholder="smtp.gmail.com" /></div>
+          <div class="field" style="width:90px;"><label>Port</label><input id="n-smtp-port" type="number" value="587" /></div>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <div class="field" style="flex:1; min-width:150px;"><label>Username</label><input id="n-smtp-user" placeholder="you@gmail.com" /></div>
+          <div class="field" style="flex:1; min-width:150px;"><label>Password / App Password</label><input id="n-smtp-pass" type="password" placeholder="(unchanged if blank)" /></div>
+        </div>
+        <div class="row" style="margin-bottom:12px;">
+          <div class="field" style="flex:1; min-width:150px;"><label>From Address</label><input id="n-smtp-from" placeholder="you@gmail.com" /></div>
+          <div class="field" style="flex:1; min-width:150px;"><label>To Address (or SMS gateway)</label><input id="n-smtp-to" placeholder="you@example.com" /></div>
+        </div>
+
+        <div class="subhead">3. Custom Command / Script <span class="tip" title="Runs any local script or executable on alert, passing NIFS_POOL_NAME, NIFS_ALERT_SEVERITY, NIFS_ALERT_TITLE, and NIFS_ALERT_MESSAGE as environment variables.">ⓘ</span></div>
+        <div class="field" style="margin-bottom:14px;">
+          <label>Command</label>
+          <input id="n-cmd" class="mono" placeholder="C:\nifs\notify.ps1  or  /usr/local/bin/notify.sh" />
+        </div>
+
+        <div class="row">
+          <button class="primary" onclick="saveNotifications()">Save Notification Settings</button>
+          <button onclick="sendTestNotification()">Send Test Alert</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div id="toast"></div>
+
+<!-- DISK DETAILS MODAL (StableBit Scanner style) -->
+<div id="fs-modal-bg" class="modal-backdrop hidden" onclick="if(event.target===this) closeFsBrowser()">
+  <div class="modal" style="max-width:740px;">
+    <div class="modal-hdr">
+      <h3 id="fs-modal-title" style="margin:0;">Browse Server Folder</h3>
+      <button class="sm" type="button" onclick="closeFsBrowser()">Close</button>
+    </div>
+    <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
+      <button class="sm" type="button" onclick="fsBrowseTo('')">Drives</button>
+      <button id="fs-up-btn" class="sm" type="button" onclick="fsBrowseUp()">Up (..)</button>
+      <input id="fs-cur-path" class="mono" style="flex:1;" placeholder="Drives / root..." onkeydown="if(event.key==='Enter') fsBrowseTo(this.value)" />
+      <button class="sm" type="button" onclick="fsBrowseTo(document.getElementById('fs-cur-path').value)">Go</button>
+      <button id="fs-mkdir-btn" class="sm" type="button" onclick="fsCreateFolder()">+ New Folder</button>
+    </div>
+    <div id="fs-shortcuts" style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:8px; max-height:76px; overflow-y:auto;"></div>
+    <div id="fs-list" style="border:1px solid var(--border); border-radius:6px; background:#0d1219; max-height:340px; overflow-y:auto; padding:4px;"></div>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; gap:8px;">
+      <span id="fs-hint" style="color:var(--muted); font-size:12px;"></span>
+      <div style="display:flex; gap:6px;">
+        <button class="sm" type="button" onclick="closeFsBrowser()">Cancel</button>
+        <button id="fs-select-btn" class="primary sm" type="button" onclick="fsConfirmCurrentDir()">Select This Folder</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="disk-modal-bg" class="modal-backdrop hidden" onclick="if(event.target===this) closeDiskModal()">
+  <div class="modal">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h2 id="dm-title" style="margin:0; font-size:17px;">Disk Details</h2>
+      <button class="sm" onclick="closeDiskModal()">Close</button>
+    </div>
+    <div id="dm-body" style="margin-top:10px; color:var(--muted);">Loading disk hardware &amp; SMART details...</div>
+  </div>
+</div>
+
+<script>
+let currentTab = 'overview';
+let lastState = null;
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  const units = ['B','KiB','MiB','GiB','TiB','PiB'];
+  let i = 0, v = b;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i >= 3 ? 2 : 1) + ' ' + units[i];
+}
+
+function fmtAge(hours) {
+  if (hours === null || hours === undefined) return '-';
+  const days = Math.floor(hours / 24);
+  const years = Math.floor(days / 365);
+  const remDays = days % 365;
+  if (years > 0) return `${years} yr${years === 1 ? '' : 's'}, ${remDays} d`;
+  if (days > 0) return `${days} day${days === 1 ? '' : 's'}`;
+  return `${hours} hr${hours === 1 ? '' : 's'}`;
+}
+
+function fmtDaysAgo(unixSec) {
+  if (!unixSec) return 'Never';
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  const days = Math.floor(diffSec / 86400);
+  if (days === 0) {
+    const hrs = Math.floor(diffSec / 3600);
+    return hrs === 0 ? 'Just now' : `${hrs} hr${hrs === 1 ? '' : 's'} ago`;
+  }
+  return `${days} day${days === 1 ? '' : 's'} ago`;
+}
+
+function fmtEta(sec) {
+  if (sec === null || sec === undefined) return 'calculating...';
+  if (sec <= 0) return '0s';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function pct(part, total) {
+  if (!total || total <= 0) return 0;
+  return Math.min(100, (part / total) * 100);
+}
+
+function stackedBarHtml(d, p, r, o, total, small) {
+  const dp = pct(d, total), pp = pct(p, total), rp = pct(r, total), op = pct(o, total);
+  const free = Math.max(0, total - d - p - r - o);
+  return `<div class="bar-wrap ${small ? 'sm' : ''}" title="Data: ${fmtBytes(d)} | Parity Used: ${fmtBytes(p)} | Parity Reserve: ${fmtBytes(r)} | Other: ${fmtBytes(o)} | Available Free: ${fmtBytes(free)}">
+    <div class="seg-data" style="width:${dp.toFixed(2)}%"></div>
+    <div class="seg-parity" style="width:${pp.toFixed(2)}%"></div>
+    <div class="seg-reserve" style="width:${rp.toFixed(2)}%"></div>
+    <div class="seg-other" style="width:${op.toFixed(2)}%"></div>
+  </div>`;
+}
+
+function showToast(msg, ok) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = ok ? 'ok' : 'err';
+  t.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => t.style.display = 'none', ok ? 5000 : 12000);
+}
+
+function switchTab(name) {
+  currentTab = name;
+  document.querySelectorAll('.tab').forEach(el => el.classList.toggle('active', el.dataset.tab === name));
+  document.querySelectorAll('.tab-view').forEach(el => el.classList.add('hidden'));
+  if (lastState && lastState.initialized) {
+    document.getElementById('tab-' + name).classList.remove('hidden');
+  }
+}
+
+function toggleAddDisk() {
+  const box = document.getElementById('add-disk-box');
+  box.classList.toggle('hidden');
+  if (!box.classList.contains('hidden')) {
+    loadSystemDisks();
+  }
+}
+
+async function loadSystemDisks() {
+  const wrap = document.getElementById('sys-disks-wrap');
+  wrap.textContent = 'Scanning system volumes...';
+  try {
+    const r = await fetch('/api/system/disks');
+    const list = await r.json();
+    if (!list.length) {
+      wrap.textContent = 'No physical volumes detected automatically. Use the Custom Folder Path option below.';
+      return;
+    }
+    wrap.innerHTML = `<table>
+      <thead><tr><th>Volume / Mount</th><th>Label</th><th>FS</th><th>Size / Free</th><th>Existing Data Mode</th><th></th></tr></thead>
+      <tbody>${list.map((d, idx) => {
+        const notes = [];
+        if (d.has_pool_part) notes.push('<span class="badge b-ok">PoolPart detected</span>');
+        if (d.is_system_drive) notes.push('<span class="badge b-warn">OS Drive</span>');
+        if (d.already_in_pool) notes.push('<span class="badge b-muted">In Pool</span>');
+        const safeName = d.name.replace(/'/g, "\\'");
+        const safePath = d.mount_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const safeDev = (d.device_path || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const modeSel = d.already_in_pool ? (notes.join(' ') || '-') : `
+          <select id="disk-mode-${idx}" style="font-size:11px; padding:3px 6px;">
+            <option value="auto" selected>${d.has_pool_part ? 'Adopt PoolPart.* (recommended)' : 'Isolated NIFSData/ (leave existing files unpooled)'}</option>
+            <option value="adopt_all">Include ALL existing files in pool &amp; parity</option>
+          </select> ${notes.join(' ')}`;
+        return `<tr>
+          <td class="mono"><strong>${d.mount_path}</strong>${d.device_path ? `<div style="color:var(--muted)">${d.device_path}</div>` : ''}</td>
+          <td>${d.label || '-'}</td>
+          <td class="mono">${d.file_system || '-'}</td>
+          <td class="mono">${fmtBytes(d.total_bytes)} / ${fmtBytes(d.free_bytes)} free</td>
+          <td>${modeSel}</td>
+          <td>${d.already_in_pool ? '' : `<button class="primary sm" onclick="addDiscoveredDisk('${safeName}','${safePath}','${safeDev}',${idx})">Add to Pool</button>`}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+  } catch (e) {
+    wrap.textContent = 'Failed to discover disks: ' + e;
+  }
+}
+
+async function postAddDisk(payload, busyLabel) {
+  setBusy(busyLabel || `Adding & scanning '${payload.name}'...`);
+  try {
+    let r = await fetch('/api/disks/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    let data = await r.json();
+    if (!data.ok && data.message && data.message.includes('FOREIGN_POOL:')) {
+      setBusy(null);
+      const ok = confirm(
+        `Disk '${payload.name}' (${payload.mount_path}) already belongs to another NIFS pool.\n\n` +
+        `Remove it from the previous pool and add it to this pool instead?\n\n` +
+        `(Old pool markers and .poolpar files will be cleared. Your user files in NIFSData/ are NOT deleted.)`
+      );
+      if (!ok) {
+        showToast('Add disk cancelled.', false);
+        return;
+      }
+      setBusy(`Adopting '${payload.name}' into this pool & scanning...`);
+      r = await fetch('/api/disks/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, force_adopt: true })
+      });
+      data = await r.json();
+    }
+    showToast(data.message || (data.ok ? 'Done' : 'Error'), data.ok);
+    await refresh();
+  } catch (e) {
+    showToast('Request failed: ' + e, false);
+  } finally {
+    setBusy(null);
+  }
+}
+
+async function addDiscoveredDisk(name, mountPath, devicePath, idx) {
+  const modeEl = document.getElementById('disk-mode-' + idx);
+  const mode = modeEl ? modeEl.value : 'auto';
+  await postAddDisk({
+    name,
+    mount_path: mountPath,
+    data_root_rel: null,
+    mode,
+    device_path: devicePath || null,
+    max_fill_pct: null
+  }, `Adding & scanning '${name}' (${mountPath})... this may take a moment on large drives`);
+  await loadSystemDisks();
+}
+
+function onMountTargetChange() {
+  const isWin = !window._lastState || window._lastState.os === 'windows';
+  const sel = document.getElementById('m-letter').value;
+  const showPath = !isWin || sel === '__folder__';
+  document.getElementById('m-path-wrap').classList.toggle('hidden', !showPath);
+  const browseBtn = document.getElementById('m-path-browse');
+  if (browseBtn) browseBtn.classList.toggle('hidden', !isWin);
+  if (isWin && sel === '__folder__') {
+    const inp = document.getElementById('m-path');
+    if (inp && (!inp.value || inp.value === '/mnt/nifs')) inp.value = '';
+  }
+}
+
+function onMountVolumeChange() {
+  const vol = document.getElementById('m-vol').value;
+  document.getElementById('m-custom-wrap').classList.toggle('hidden', vol !== '__custom__');
+}
+
+function pickMountFolder() {
+  const cur = document.getElementById('m-path').value.trim();
+  openFsBrowser('dir', cur, 'Select Empty Mount Folder', (p) => {
+    document.getElementById('m-path').value = p;
+  });
+}
+
+function pickCustomVolumeFile() {
+  const cur = document.getElementById('m-custom-path').value.trim();
+  openFsBrowser('file', cur, 'Select Custom Volume Config File', (p) => {
+    document.getElementById('m-custom-path').value = p;
+  });
+}
+
+function onCustomVolumeSelect() {
+  const st = window._lastState;
+  const sel = document.getElementById('cvm-mount-sel');
+  const ed = document.getElementById('cvm-editor');
+  if (!st || !sel || !ed) return;
+  const m = (st.active_mounts || []).find(x => x.is_custom_volume && x.mount_point === sel.value);
+  if (m && m.custom_config_text) {
+    ed.value = m.custom_config_text;
+  }
+}
+
+function loadCustomVolumeFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const ed = document.getElementById('cvm-editor');
+    if (ed) ed.value = String(reader.result || '');
+    showToast(`Loaded '${file.name}' into editor — click Apply Live to update mount.`, true);
+  };
+  reader.readAsText(file);
+  input.value = '';
+}
+
+function exportCustomVolumeConfig() {
+  const sel = document.getElementById('cvm-mount-sel');
+  if (!sel || !sel.value) { showToast('No custom volume mounted to export.', false); return; }
+  window.location.href = '/api/mounts/custom-config/export?mount_point=' + encodeURIComponent(sel.value);
+}
+
+async function applyCustomVolumeConfig() {
+  const sel = document.getElementById('cvm-mount-sel');
+  const ed = document.getElementById('cvm-editor');
+  if (!sel || !sel.value) { showToast('No custom volume mounted.', false); return; }
+  const text = (ed ? ed.value : '').trim();
+  if (!text) { showToast('Config cannot be empty.', false); return; }
+  await postAction('/api/mounts/custom-config', {
+    mount_point: sel.value,
+    config_text: text
+  }, `Hot-reloading custom volume on ${sel.value}...`);
+}
+
+async function mountDrive() {
+  const isWin = !window._lastState || window._lastState.os === 'windows';
+  const letterVal = document.getElementById('m-letter').value;
+  const mp = (isWin && letterVal !== '__folder__')
+    ? letterVal
+    : document.getElementById('m-path').value.trim();
+  const vol = document.getElementById('m-vol').value;
+  const customPath = vol === '__custom__' ? document.getElementById('m-custom-path').value.trim() : null;
+  if (!mp) { showToast(isWin ? 'Select a drive letter or enter an empty folder path' : 'Enter a mount directory (e.g. /mnt/nifs)', false); return; }
+  if (vol === '__custom__' && !customPath) { showToast('Select or enter a custom volume config file', false); return; }
+  await postAction('/api/mounts/mount', {
+    mount_point: mp,
+    volume_name: vol === '__custom__' ? null : (vol || null),
+    custom_config_path: customPath,
+    read_only: document.getElementById('m-ro').checked,
+    auto_sync: true
+  });
+}
+
+async function unmountDrive(mp) {
+  await postAction('/api/mounts/unmount', { mount_point: mp });
+}
+
+async function setPoolPlacement(policy) {
+  await postAction('/api/mounts/placement', { policy }, `Switching write allocation to ${policy}...`);
+}
+
+function setBusy(label) {
+  const bar = document.getElementById('busy-bar');
+  if (label) {
+    document.getElementById('busy-text').textContent = label;
+    bar.classList.add('show');
+    document.querySelectorAll('button').forEach(b => b.disabled = true);
+  } else {
+    bar.classList.remove('show');
+    document.querySelectorAll('button').forEach(b => b.disabled = false);
+  }
+}
+
+async function postAction(url, payload, busyLabel) {
+  setBusy(busyLabel || 'Working...');
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json();
+    showToast(data.message || (data.ok ? 'Done' : 'Error'), data.ok);
+    await refresh();
+  } catch (e) {
+    showToast('Request failed: ' + e, false);
+  } finally {
+    setBusy(null);
+  }
+}
+
+async function initPool() {
+  await postAction('/api/init', {
+    name: document.getElementById('w-name').value.trim() || 'main',
+    data_shards: parseInt(document.getElementById('w-k').value, 10),
+    parity_shards: parseInt(document.getElementById('w-p').value, 10),
+    chunk_mib: parseInt(document.getElementById('w-chunk').value, 10),
+    block_kib: parseInt(document.getElementById('w-block').value, 10),
+    max_fill_pct: parseFloat(document.getElementById('w-fill').value)
+  });
+}
+
+async function addDisk() {
+  await postAddDisk({
+    name: document.getElementById('ad-name').value.trim(),
+    mount_path: document.getElementById('ad-mount').value.trim(),
+    data_root_rel: document.getElementById('ad-root').value.trim() || null,
+    device_path: document.getElementById('ad-dev').value.trim() || null,
+    max_fill_pct: parseFloat(document.getElementById('ad-fill').value) || null
+  });
+}
+
+async function drainDisk(name) {
+  if (!confirm(`Evacuate all data & .poolpar chunks off '${name}' onto other pool disks and retire it?`)) return;
+  await postAction('/api/disks/drain', { disk_name: name }, `Draining '${name}'...`);
+}
+
+async function detachDisk(name) {
+  if (!confirm(`Detach '${name}' from the pool? No user files will be moved or deleted.`)) return;
+  await postAction('/api/disks/detach', { disk_name: name }, `Detaching '${name}'...`);
+}
+
+async function openDiskDetails(name) {
+  document.getElementById('dm-title').textContent = `Disk Details — ${name}`;
+  document.getElementById('dm-body').innerHTML = 'Querying hardware &amp; SMART info...';
+  document.getElementById('disk-modal-bg').classList.remove('hidden');
+  try {
+    const r = await fetch('/api/disks/details?name=' + encodeURIComponent(name));
+    const d = await r.json();
+    if (d.ok === false) {
+      document.getElementById('dm-body').textContent = 'Error: ' + d.message;
+      return;
+    }
+    const rpm = d.rotation_rate ? (d.rotation_rate === 0 ? 'SSD (Non-rotating)' : `${d.rotation_rate.toLocaleString()} RPM`) : '-';
+    const secSize = (d.physical_sector_size || d.logical_sector_size)
+      ? `Physical: ${d.physical_sector_size || '-'} B / Logical: ${d.logical_sector_size || '-'} B` : '-';
+    const safeName = name.replace(/'/g, "\\'");
+    document.getElementById('dm-body').innerHTML = `
+      <div class="subhead">Hardware Overview</div>
+      <div class="kv-grid">
+        <div class="kv-k">Device Path</div><div class="kv-v">${d.device_path || 'Not detected'}</div>
+        <div class="kv-k">Mount Path</div><div class="kv-v">${d.mount_path}</div>
+        <div class="kv-k">Size</div><div class="kv-v">${fmtBytes(d.size_bytes)} (${(d.size_bytes || 0).toLocaleString()} bytes)</div>
+        <div class="kv-k">Model</div><div class="kv-v">${d.model || '-'}</div>
+        <div class="kv-k">Serial Number</div><div class="kv-v">${d.serial_number || '-'}</div>
+        <div class="kv-k">Firmware</div><div class="kv-v">${d.firmware_version || '-'}</div>
+        <div class="kv-k">Media / Bus</div><div class="kv-v">${d.media_type || '-'} / ${d.bus_type || '-'}</div>
+        <div class="kv-k">Partition Style</div><div class="kv-v">${d.partition_style || '-'}</div>
+        <div class="kv-k">Sector Size</div><div class="kv-v">${secSize}</div>
+        <div class="kv-k">Rotation Speed</div><div class="kv-v">${rpm}</div>
+        <div class="kv-k">OS Health Status</div><div class="kv-v">${d.health_status || '-'}</div>
+      </div>
+
+      <div class="subhead">S.M.A.R.T. &amp; Surface Health</div>
+      <div class="kv-grid">
+        <div class="kv-k">SMART Status</div><div class="kv-v">${healthBadge(d.smart_health)} ${d.smart_passed === true ? '(Passed)' : d.smart_passed === false ? '(FAILED)' : ''}</div>
+        <div class="kv-k">Temperature</div><div class="kv-v">${d.temperature_c !== null && d.temperature_c !== undefined ? d.temperature_c + ' °C' : '-'}</div>
+        <div class="kv-k">Power-On Age</div><div class="kv-v">${fmtAge(d.power_on_hours)}${d.power_on_hours ? ` (${d.power_on_hours.toLocaleString()} hrs)` : ''}</div>
+        ${d.wear_pct !== null && d.wear_pct !== undefined ? `<div class="kv-k">SSD Wear Used</div><div class="kv-v">${d.wear_pct}%</div>` : ''}
+        <div class="kv-k">Reallocated Sectors</div><div class="kv-v">${d.reallocated_sectors}</div>
+        <div class="kv-k">Pending Sectors</div><div class="kv-v">${d.pending_sectors}</div>
+        <div class="kv-k">Offline Uncorrectable</div><div class="kv-v">${d.offline_uncorrectable}</div>
+        <div class="kv-k">Reported Uncorrectable</div><div class="kv-v">${d.reported_uncorrectable}</div>
+        <div class="kv-k">NVMe Media Errors</div><div class="kv-v">${d.nvme_media_errors}</div>
+        <div class="kv-k">Surface Bad Sectors</div><div class="kv-v">${d.surface_bad_sectors}</div>
+        <div class="kv-k">Last Surface Scan</div><div class="kv-v">${fmtDaysAgo(d.last_surface_scan_at)}</div>
+      </div>
+      ${(d.smart_reasons && d.smart_reasons.length) ? `<div style="margin-bottom:12px; color:var(--warn);"><strong>Notes:</strong> ${d.smart_reasons.join('; ')}</div>` : ''}
+
+      ${(d.smart_attributes && d.smart_attributes.length) ? `
+        <details style="margin-bottom:12px;">
+          <summary style="cursor:pointer; color:var(--accent); font-size:12px; margin-bottom:6px;">Raw S.M.A.R.T. Attribute Table (${d.smart_attributes.length} attributes)</summary>
+          <table style="font-size:12px;">
+            <thead><tr><th>ID</th><th>Attribute</th><th>Val</th><th>Worst</th><th>Thresh</th><th>Raw</th></tr></thead>
+            <tbody>${d.smart_attributes.map(a => `<tr>
+              <td class="mono">${a.id}</td>
+              <td>${a.name}</td>
+              <td class="mono">${a.value}</td>
+              <td class="mono">${a.worst}</td>
+              <td class="mono">${a.thresh}</td>
+              <td class="mono">${a.raw_string}</td>
+            </tr>`).join('')}</tbody>
+          </table>
+        </details>
+      ` : ''}
+
+      <div class="subhead">Override OS Device Path</div>
+      <div class="row">
+        <input id="dm-dev-input" value="${(d.device_path || '').replace(/"/g, '&quot;')}" placeholder="${(!window._lastState || window._lastState.os === 'windows') ? '\\\\.\\PhysicalDrive0' : '/dev/sda'}" style="flex:1;" />
+        <button class="sm primary" onclick="saveDeviceOverride('${safeName}')">Save Path</button>
+      </div>
+    `;
+  } catch (e) {
+    document.getElementById('dm-body').textContent = 'Failed to load details: ' + e;
+  }
+}
+
+function closeDiskModal() {
+  document.getElementById('disk-modal-bg').classList.add('hidden');
+}
+
+async function saveDeviceOverride(name) {
+  const val = document.getElementById('dm-dev-input').value.trim();
+  if (!val) return;
+  await postAction('/api/disks/device', { disk_name: name, device_path: val }, 'Updating device path...');
+  await openDiskDetails(name);
+}
+
+async function cancelScan() {
+  await postAction('/api/actions/scanner/cancel', {}, 'Cancelling scan...');
+}
+
+async function runScrub() {
+  const raw = document.getElementById('op-scrub-pct').value.trim();
+  await postAction('/api/actions/scrub', {
+    percent: raw ? parseFloat(raw) : null,
+    heal: document.getElementById('op-scrub-heal').checked
+  });
+}
+
+async function runRebalance() {
+  await postAction('/api/actions/rebalance', {
+    max_moves: parseInt(document.getElementById('op-reb-moves').value, 10) || 50,
+    target_spread_pct: parseFloat(document.getElementById('op-reb-spread').value) || 5.0
+  });
+}
+
+async function runScanner() {
+  await postAction('/api/actions/scanner', {
+    force: document.getElementById('op-scan-force').checked,
+    auto_evacuate: document.getElementById('op-scan-evac').checked
+  }, 'Starting background scanner...');
+}
+
+async function setParityLevel() {
+  const p = parseInt(document.getElementById('op-new-p').value, 10);
+  if (isNaN(p) || p < 0) { showToast('Redundancy level P must be 0 or greater', false); return; }
+  const msg = p === 0
+    ? 'Disable parity completely (P=0) and remove all .poolpar files? Your data files will remain untouched.'
+    : `Set global pool redundancy level to P=${p}?`;
+  if (!confirm(msg)) return;
+  await postAction('/api/actions/set-parity', { new_p: p }, `Updating redundancy level to P=${p}...`);
+}
+
+async function resetParity() {
+  const ok = confirm(
+    'RESET ALL PARITY DATA?\n\n' +
+    'This will permanently delete all .poolpar parity files across every disk in the pool and clear all stripe/parity metadata in the database so the next Sync rebuilds parity cleanly from scratch.\n\n' +
+    '• Your user files, disks, and pool settings will NOT be touched.\n' +
+    '• Your pool will have NO parity protection until the next Sync completes.\n\n' +
+    'Are you sure you want to reset parity?'
+  );
+  if (!ok) return;
+  await postAction('/api/actions/reset-parity', {}, 'Deleting .poolpar files and resetting parity metadata...');
+}
+
+function pickRecoveryFolder() {
+  const cur = document.getElementById('op-rec-dest').value.trim();
+  openFsBrowser('dir', cur, 'Select Recovery Destination Folder', (p) => {
+    document.getElementById('op-rec-dest').value = p;
+  });
+}
+
+function toggleRecoverMode() {
+  const mode = document.getElementById('op-rec-mode').value;
+  document.getElementById('op-rec-dest-wrap').classList.toggle('hidden', mode !== 'external');
+}
+
+async function cancelSync() {
+  await postAction('/api/actions/sync/cancel', {}, 'Cancelling parity sync...');
+}
+
+async function cancelScrub() {
+  await postAction('/api/actions/scrub/cancel', {}, 'Cancelling scrub...');
+}
+
+function toggleDedupeDisk() {
+  const pol = document.getElementById('op-dedupe-policy').value;
+  document.getElementById('op-dedupe-disk-wrap').classList.toggle('hidden', pol !== 'PREFER_DISK');
+}
+
+async function cancelDedupe() {
+  await postAction('/api/actions/dedupe/cancel', {}, 'Cancelling deduplication...');
+}
+
+async function cancelRebalance() {
+  await postAction('/api/actions/rebalance/cancel', {}, 'Cancelling rebalance...');
+}
+
+async function runDedupe(dryRun) {
+  const policy = document.getElementById('op-dedupe-policy').value;
+  const preferDisk = document.getElementById('op-dedupe-disk').value || null;
+  if (!dryRun) {
+    if (!confirm('Verify duplicate file paths with BLAKE3 and delete exact byte-for-byte duplicate copies? Conflicting files with differing content will NEVER be deleted.')) return;
+  }
+  await postAction('/api/actions/dedupe', {
+    policy,
+    prefer_disk: policy === 'PREFER_DISK' ? preferDisk : null,
+    dry_run: dryRun
+  }, dryRun ? 'Starting duplicate verification (dry run)...' : 'Starting BLAKE3-verified deduplication...');
+}
+
+async function saveMaintenanceSchedule() {
+  await postAction('/api/maintenance/config', {
+    surface_scan_interval_days: parseInt(document.getElementById('mc-scan-days').value, 10) || 30,
+    max_concurrent_surface_scans: parseInt(document.getElementById('mc-max-scans').value, 10) || 2,
+    smart_check_interval_hours: parseInt(document.getElementById('mc-smart-hrs').value, 10) || 4,
+    daily_scrub_pct: parseFloat(document.getElementById('mc-scrub-pct').value) || 3.5,
+    disk_idle_minutes: parseInt(document.getElementById('mc-idle-min').value, 10) || 0
+  }, 'Saving background maintenance schedule...');
+}
+
+function fmtPowerOnYearsDays(hours) {
+  if (hours === null || hours === undefined) return '-';
+  const totalDays = Math.floor(hours / 24);
+  const years = Math.floor(totalDays / 365);
+  const days = totalDays % 365;
+  if (years > 0) return `${years}y ${days}d`;
+  if (days > 0) return `${days}d`;
+  return `${hours}h (< 1d)`;
+}
+
+async function cancelRecover() {
+  await postAction('/api/disks/recover/cancel', {}, 'Cancelling recovery...');
+}
+
+const dismissedBanners = { sync: null, recover: null, scrub: null, dedupe: null, rebalance: null };
+const prevRunning = { scan: false, sync: false, recover: false, scrub: false, dedupe: false, rebalance: false };
+
+function saveLogRollover() {
+  const v = parseInt(document.getElementById('log-max-input').value, 10);
+  if (isNaN(v) || v < 10) { showToast('Rollover limit must be at least 10 entries', false); return; }
+  postAction('/api/logs/config', { max_entries: v }, 'Updating log rollover limit...');
+}
+
+function exportLogs() {
+  window.location.href = '/api/logs/export';
+}
+
+function clearLogs() {
+  if (!confirm('Clear all retained event log entries?')) return;
+  postAction('/api/logs/clear', {}, 'Clearing event log...');
+}
+
+function renderLogs() {
+  const st = window._lastState;
+  const tbody = document.getElementById('log-tbody');
+  if (!st || !tbody) return;
+  const lvl = (document.getElementById('log-filter-lvl') || {}).value || 'ALL';
+  const cat = (document.getElementById('log-filter-cat') || {}).value || 'ALL';
+
+  // Merge alerts + event logs into a single unified timeline (newest first),
+  // deduplicating any log line that already has a matching alert record so it only appears once.
+  const unified = [];
+  const alertKeys = new Set();
+  for (const a of (st.alerts || [])) {
+    const key = `${a.message}`;
+    alertKeys.add(key);
+    unified.push({
+      created_at: a.created_at || 0,
+      level: a.severity === 'CRITICAL' ? 'CRITICAL' : (a.severity === 'WARNING' ? 'WARN' : a.severity),
+      category: 'ALERT',
+      message: a.message,
+      alert_id: a.alert_id,
+      acknowledged: Boolean(a.acknowledged),
+      is_alert: true
+    });
+  }
+  for (const l of (st.logs || [])) {
+    if (alertKeys.has(l.message)) continue;
+    unified.push({
+      created_at: l.created_at || 0,
+      level: l.level,
+      category: l.category,
+      message: l.message,
+      alert_id: null,
+      acknowledged: false,
+      is_alert: false
+    });
+  }
+  unified.sort((a, b) => (b.created_at - a.created_at));
+
+  const rows = unified.filter(e => {
+    const lvlOk = lvl === 'ALL'
+      || (lvl === 'ALERTS' && e.is_alert)
+      || (lvl === 'UNACK' && e.is_alert && !e.acknowledged)
+      || (lvl === 'ERROR' && (e.level === 'ERROR' || e.level === 'CRITICAL'))
+      || e.level === lvl;
+    const catOk = cat === 'ALL' || e.category === cat;
+    return lvlOk && catOk;
+  });
+
+  const cnt = document.getElementById('log-count');
+  if (cnt) cnt.textContent = `${rows.length} / ${st.log_max_entries || 500}`;
+  tbody.innerHTML = rows.length
+    ? rows.map(e => {
+        const ts = e.created_at ? new Date(e.created_at * 1000).toLocaleString() : '-';
+        const bCls = (e.level === 'ERROR' || e.level === 'CRITICAL') ? 'b-crit' : (e.level === 'WARN' || e.level === 'WARNING') ? 'b-warn' : 'b-ok';
+        const alarmHtml = e.is_alert
+          ? (e.acknowledged
+              ? '<span class="badge b-muted">ACK</span>'
+              : `<span class="badge b-crit">ALARM</span> <button class="sm" style="margin-left:4px;" onclick="postAction('/api/alerts/ack',{alert_id:${e.alert_id}})">Ack</button>`)
+          : '<span style="color:var(--muted); font-size:12px;">—</span>';
+        const rowStyle = (e.is_alert && !e.acknowledged) ? ' style="background:rgba(248,81,73,0.08);"' : '';
+        return `<tr${rowStyle}>
+          <td class="mono" style="color:var(--muted); white-space:nowrap;">${ts}</td>
+          <td><span class="badge ${bCls}">${e.level}</span></td>
+          <td class="mono">${e.category}</td>
+          <td>${e.message}</td>
+          <td style="white-space:nowrap;">${alarmHtml}</td>
+        </tr>`;
+      }).join('')
+    : '<tr><td colspan="5" style="color:var(--muted)">No events match the current filter.</td></tr>';
+}
+
+async function saveNotifications() {
+  const passVal = document.getElementById('n-smtp-pass').value;
+  await postAction('/api/notifications/config', {
+    min_severity: document.getElementById('n-min-sev').value,
+    webhook_url: document.getElementById('n-webhook').value.trim(),
+    smtp_host: document.getElementById('n-smtp-host').value.trim(),
+    smtp_port: parseInt(document.getElementById('n-smtp-port').value, 10) || 587,
+    smtp_user: document.getElementById('n-smtp-user').value.trim(),
+    smtp_pass: passVal ? passVal : null,
+    smtp_from: document.getElementById('n-smtp-from').value.trim(),
+    smtp_to: document.getElementById('n-smtp-to').value.trim(),
+    custom_command: document.getElementById('n-cmd').value.trim()
+  }, 'Saving alert notification settings...');
+  document.getElementById('n-smtp-pass').value = '';
+}
+
+async function sendTestNotification() {
+  await postAction('/api/notifications/test', {}, 'Sending test alert notification...');
+}
+
+function dismissBanner(kind) {
+  const st = window._lastState;
+  if (kind === 'sync' && st && st.active_sync) dismissedBanners.sync = st.active_sync.status_message;
+  if (kind === 'recover' && st && st.active_recover) dismissedBanners.recover = st.active_recover.status_message;
+  if (kind === 'scrub' && st && st.active_scrub) dismissedBanners.scrub = st.active_scrub.status_message;
+  if (kind === 'dedupe' && st && st.active_dedupe) dismissedBanners.dedupe = st.active_dedupe.status_message;
+  if (kind === 'rebalance' && st && st.active_rebalance) dismissedBanners.rebalance = st.active_rebalance.status_message;
+  document.getElementById(kind + '-card').classList.add('hidden');
+}
+
+async function recoverDisk() {
+  const disk = document.getElementById('op-rec-disk').value;
+  const mode = document.getElementById('op-rec-mode').value;
+  const intoPool = mode === 'into_pool';
+  const dest = document.getElementById('op-rec-dest').value.trim();
+  if (!disk) { showToast('Select a disk to recover', false); return; }
+  if (!intoPool && !dest) { showToast('Select or enter a destination directory', false); return; }
+  if (intoPool) {
+    if (!confirm(`Reconstruct all files from '${disk}' directly onto the remaining healthy pool disks?`)) return;
+  }
+  await postAction('/api/disks/recover', {
+    disk_name: disk,
+    into_pool: intoPool,
+    dest_dir: intoPool ? '' : dest
+  }, `Starting recovery of '${disk}'...`);
+}
+
+async function createVolume() {
+  const q = document.getElementById('v-quota').value.trim();
+  await postAction('/api/volumes/create', {
+    name: document.getElementById('v-name').value.trim(),
+    subdir_prefix: document.getElementById('v-sub').value.trim(),
+    quota_gib: q ? parseInt(q, 10) : null,
+    read_only: document.getElementById('v-ro').checked,
+    placement_policy: document.getElementById('v-policy').value
+  });
+}
+
+async function resizeQuota(name) {
+  const q = prompt(`New quota in GiB for volume '${name}' (leave blank for unbounded):`);
+  if (q === null) return;
+  await postAction('/api/volumes/quota', { name, quota_gib: q.trim() ? parseInt(q.trim(), 10) : null });
+}
+
+async function saveSettings() {
+  const ex = document.getElementById('s-excludes').value.split('\n').map(s => s.trim()).filter(Boolean);
+  await postAction('/api/config/update', {
+    default_max_fill_pct: parseFloat(document.getElementById('s-fill').value),
+    excludes: ex
+  });
+}
+
+function healthBadge(h) {
+  if (h === 'HEALTHY') return '<span class="badge b-ok">HEALTHY</span>';
+  if (h === 'WARNING') return '<span class="badge b-warn">WARNING</span>';
+  if (h === 'CRITICAL') return '<span class="badge b-crit">CRITICAL</span>';
+  return `<span class="badge b-muted">${h}</span>`;
+}
+
+function stateBadge(s) {
+  if (s === 'ACTIVE') return '<span class="badge b-ok">ACTIVE</span>';
+  if (s === 'DRAINING') return '<span class="badge b-warn">DRAINING</span>';
+  if (s === 'OFFLINE') return '<span class="badge b-crit">OFFLINE</span>';
+  return `<span class="badge b-muted">${s}</span>`;
+}
+
+async function refresh() {
+  const r = await fetch('/api/state');
+  const st = await r.json();
+  lastState = st;
+
+  if (!st.initialized) {
+    document.getElementById('hdr-meta').textContent = 'Not Initialized';
+    document.getElementById('nav-tabs').classList.add('hidden');
+    document.querySelectorAll('.tab-view').forEach(el => el.classList.add('hidden'));
+    document.getElementById('wiz-db').textContent = st.db_path;
+    document.getElementById('view-wizard').classList.remove('hidden');
+    return;
+  }
+
+  document.getElementById('view-wizard').classList.add('hidden');
+  document.getElementById('nav-tabs').classList.remove('hidden');
+  switchTab(currentTab);
+
+  const p = st.pool;
+  document.getElementById('hdr-meta').textContent = `Pool: ${p.name} | K=${p.data_shards} P=${p.parity_shards} | DB: ${st.db_path}`;
+
+  const unack = st.alerts.filter(a => !a.acknowledged).length;
+  const ab = document.getElementById('alert-badge');
+  ab.textContent = unack;
+  ab.className = 'badge ' + (unack > 0 ? 'b-crit' : 'b-muted');
+
+  // KPIs
+  document.getElementById('kpi-grid').innerHTML = `
+    <div class="card"><div class="kpi-label">Total Raw</div><div class="kpi-val">${fmtBytes(p.total_bytes)}</div></div>
+    <div class="card"><div class="kpi-label">Protected Data</div><div class="kpi-val" style="color:var(--data)">${fmtBytes(p.data_bytes)}</div></div>
+    <div class="card"><div class="kpi-label">Parity (.poolpar)</div><div class="kpi-val" style="color:var(--parity)">${fmtBytes(p.parity_bytes)}</div></div>
+    <div class="card"><div class="kpi-label">Available Free</div><div class="kpi-val" style="color:var(--ok)">${fmtBytes(p.free_bytes)}</div></div>
+    <div class="card"><div class="kpi-label">Stripes (Clean / Total)</div><div class="kpi-val">${p.clean_stripes} / ${p.total_stripes}</div></div>
+    <div class="card"><div class="kpi-label">Redundancy</div><div class="kpi-val">K=${p.data_shards}, P=${p.parity_shards}</div></div>
+  `;
+
+  // Mount bar: drive letters + empty folder option on Windows, mount directory input on Linux
+  const isWin = !st.os || st.os === 'windows';
+  const lw = document.getElementById('m-letter-wrap');
+  if (lw) lw.classList.toggle('hidden', !isWin);
+  const mLetter = document.getElementById('m-letter');
+  const prevLetter = mLetter.value;
+  mLetter.innerHTML = (st.available_drive_letters || []).map(l => `<option value="${l}">${l}\\</option>`).join('')
+    + (isWin ? '<option value="__folder__">Empty Folder...</option>' : '');
+  if (prevLetter && (prevLetter === '__folder__' || (st.available_drive_letters || []).includes(prevLetter))) {
+    mLetter.value = prevLetter;
+  }
+  onMountTargetChange();
+
+  const mVol = document.getElementById('m-vol');
+  const prevVol = mVol.value;
+  mVol.innerHTML = `<option value="default">default (whole pool)</option>` +
+    st.volumes.map(v => `<option value="${v.name}">${v.name}</option>`).join('') +
+    `<option value="__custom__">Custom Volume (config file)...</option>`;
+  if (prevVol) mVol.value = prevVol;
+  onMountVolumeChange();
+
+  const mPol = document.getElementById('m-policy');
+  if (mPol && p.default_placement) mPol.value = p.default_placement;
+
+  const am = st.active_mounts || [];
+  document.getElementById('active-mounts-list').innerHTML = am.length
+    ? am.map(m => {
+        const isDriveLetter = isWin && m.mount_point.length === 2 && m.mount_point.endsWith(':');
+        return `<span class="badge b-ok" style="padding:4px 9px; font-size:12px;">
+          ${m.mount_point}${isDriveLetter ? '\\' : ''} (${m.volume_name}${m.read_only ? ', RO' : ''}${m.managed_by_service ? ', Service' : ''})
+          ${m.managed_by_service ? '' : `<button class="sm danger" style="margin-left:6px;" onclick="unmountDrive('${m.mount_point.replace(/\\/g, '\\\\')}')">Unmount</button>`}
+        </span>`;
+      }).join('')
+    : '<span class="badge b-muted">Not Mounted</span>';
+
+  // Whole-pool bar
+  const pRes = p.parity_reserve_bytes || 0;
+  document.getElementById('pool-bar').innerHTML = stackedBarHtml(p.data_bytes, p.parity_bytes, pRes, p.other_bytes, p.total_bytes, false);
+  const usedPct = pct(p.total_bytes - p.free_bytes, p.total_bytes).toFixed(1);
+  document.getElementById('pool-bar-summary').textContent = `${usedPct}% allocated/reserved of ${fmtBytes(p.total_bytes)}`;
+  document.getElementById('pool-legend').innerHTML = `
+    <span><span class="dot" style="background:var(--data)"></span>Data: ${fmtBytes(p.data_bytes)}</span>
+    <span><span class="dot" style="background:var(--parity)"></span>Parity Used: ${fmtBytes(p.parity_bytes)}</span>
+    <span><span class="dot" style="background:var(--reserve)"></span>Parity Reserve: ${fmtBytes(pRes)}</span>
+    <span><span class="dot" style="background:var(--other)"></span>Non-Pool / Other: ${fmtBytes(p.other_bytes)}</span>
+    <span><span class="dot" style="background:var(--free)"></span>Available Free: ${fmtBytes(p.free_bytes)}</span>
+  `;
+
+  // Live Scanner, Sync & Recovery Progress Banners (auto-hide on clean completion; poll 1s while running)
+  window._lastState = st;
+  const sc = st.active_scan;
+  const scCard = document.getElementById('scan-card');
+  if (sc && sc.running) {
+    scCard.classList.remove('hidden');
+    document.getElementById('scan-title').textContent = sc.status_message;
+    const scCur = sc.current_bytes_per_sec > 0 ? `${fmtBytes(sc.current_bytes_per_sec)}/s` : null;
+    const scAvg = sc.bytes_per_sec > 0 ? `${fmtBytes(sc.bytes_per_sec)}/s` : '-';
+    const speed = scCur ? `${scCur} (avg ${scAvg})` : scAvg;
+    document.getElementById('scan-meta').textContent = `${sc.percent.toFixed(1)}% | ${fmtBytes(sc.bytes_scanned)} / ${fmtBytes(sc.total_bytes_est)} | ${speed} | ETA: ${fmtEta(sc.eta_secs)} | Bad: ${sc.bad_sectors_found}`;
+    document.getElementById('scan-bar-fill').style.width = `${Math.min(100, sc.percent).toFixed(1)}%`;
+    document.getElementById('scan-cancel-btn').classList.remove('hidden');
+  } else {
+    if (prevRunning.scan && sc && sc.status_message) showToast(sc.status_message, !sc.cancelled);
+    scCard.classList.add('hidden');
+  }
+  prevRunning.scan = Boolean(sc && sc.running);
+
+  const sy = st.active_sync;
+  const syCard = document.getElementById('sync-card');
+  if (sy && sy.running) {
+    dismissedBanners.sync = null;
+    syCard.classList.remove('hidden');
+    document.getElementById('sync-title').textContent = sy.status_message;
+    const sCur = sy.current_bytes_per_sec > 0 ? `${fmtBytes(sy.current_bytes_per_sec)}/s` : null;
+    const sAvg = sy.bytes_per_sec > 0 ? `${fmtBytes(sy.bytes_per_sec)}/s` : '-';
+    const sSpeed = sCur ? `${sCur} (avg ${sAvg})` : sAvg;
+    const syBadge = document.getElementById('sync-badge');
+    if (sy.cancelling) {
+      syBadge.textContent = 'Cancelling';
+      syBadge.className = 'badge b-warn';
+    } else if (sy.paused) {
+      syBadge.textContent = 'Paused';
+      syBadge.className = 'badge b-warn';
+    } else {
+      syBadge.textContent = 'Running';
+      syBadge.className = 'badge b-ok';
+    }
+    const sCancelBtn = document.getElementById('sync-cancel-btn');
+    sCancelBtn.classList.toggle('hidden', Boolean(sy.cancelling));
+    sCancelBtn.disabled = false;
+    sCancelBtn.textContent = 'Cancel Sync';
+    document.getElementById('sync-dismiss-btn').classList.add('hidden');
+    document.getElementById('sync-meta').textContent = sy.bytes_total > 0
+      ? `${sy.percent.toFixed(1)}% | Stripes: ${sy.stripes_done}/${sy.stripes_total} | ${fmtBytes(sy.bytes_done)} / ${fmtBytes(sy.bytes_total)} | ${sSpeed} | ETA: ${fmtEta(sy.eta_secs)}`
+      : (sy.stripes_total > 0 ? `${sy.percent.toFixed(1)}% (${sy.stripes_done.toLocaleString()} / ${sy.stripes_total.toLocaleString()})` : 'Preparing...');
+    document.getElementById('sync-bar-fill').style.width = `${Math.min(100, sy.percent).toFixed(1)}%`;
+  } else if (sy && sy.last_error && dismissedBanners.sync !== sy.status_message) {
+    if (prevRunning.sync) showToast(sy.status_message, false);
+    syCard.classList.remove('hidden');
+    document.getElementById('sync-title').textContent = sy.status_message;
+    const syBadge = document.getElementById('sync-badge');
+    syBadge.textContent = 'Failed';
+    syBadge.className = 'badge b-crit';
+    document.getElementById('sync-cancel-btn').classList.add('hidden');
+    document.getElementById('sync-dismiss-btn').classList.remove('hidden');
+    document.getElementById('sync-meta').textContent = sy.last_error;
+    document.getElementById('sync-bar-fill').style.width = `${Math.min(100, sy.percent).toFixed(1)}%`;
+  } else {
+    if (prevRunning.sync && sy && sy.status_message) showToast(sy.status_message, !sy.cancelled);
+    syCard.classList.add('hidden');
+  }
+  prevRunning.sync = Boolean(sy && sy.running);
+
+  // Update Parity Sync card Pause/Resume status & button visibility
+  const pResumeBtn = document.getElementById('op-sync-resume-btn');
+  const pStatusEl = document.getElementById('op-sync-pause-status');
+  if (pResumeBtn && pStatusEl) {
+    if (st.sync_paused) {
+      pResumeBtn.classList.remove('hidden');
+      pStatusEl.classList.remove('hidden');
+      if (st.sync_pause_until && st.sync_pause_until > 0) {
+        const untilStr = new Date(st.sync_pause_until * 1000).toLocaleString();
+        pStatusEl.textContent = `Syncs paused until ${untilStr}`;
+      } else {
+        pStatusEl.textContent = 'Syncs paused until manually resumed';
+      }
+    } else {
+      pResumeBtn.classList.add('hidden');
+      pStatusEl.classList.add('hidden');
+    }
+  }
+
+  const rv = st.active_recover;
+  const rvCard = document.getElementById('recover-card');
+  if (rv && rv.running) {
+    dismissedBanners.recover = null;
+    rvCard.classList.remove('hidden');
+    document.getElementById('recover-title').textContent = rv.status_message;
+    const rCur = rv.current_bytes_per_sec > 0 ? `${fmtBytes(rv.current_bytes_per_sec)}/s` : null;
+    const rAvg = rv.bytes_per_sec > 0 ? `${fmtBytes(rv.bytes_per_sec)}/s` : '-';
+    const rSpeed = rCur ? `${rCur} (avg ${rAvg})` : rAvg;
+    document.getElementById('recover-meta').textContent = rv.bytes_total > 0
+      ? `${rv.percent.toFixed(1)}% | Chunks: ${rv.chunks_done}/${rv.chunks_total} | Files: ${rv.files_restored} | ${fmtBytes(rv.bytes_done)} / ${fmtBytes(rv.bytes_total)} | ${rSpeed} | ETA: ${fmtEta(rv.eta_secs)}`
+      : `Chunks: ${rv.chunks_done}/${rv.chunks_total} | Files: ${rv.files_restored}`;
+    document.getElementById('recover-bar-fill').style.width = `${Math.min(100, rv.percent).toFixed(1)}%`;
+    const rCancelBtn = document.getElementById('recover-cancel-btn');
+    rCancelBtn.classList.toggle('hidden', Boolean(rv.cancelling));
+    rCancelBtn.disabled = false;
+    rCancelBtn.textContent = 'Cancel Recovery';
+    document.getElementById('recover-dismiss-btn').classList.add('hidden');
+  } else if (rv && rv.last_error && dismissedBanners.recover !== rv.status_message) {
+    if (prevRunning.recover) showToast(rv.status_message, false);
+    rvCard.classList.remove('hidden');
+    document.getElementById('recover-title').textContent = rv.status_message;
+    document.getElementById('recover-meta').textContent = rv.last_error;
+    document.getElementById('recover-cancel-btn').classList.add('hidden');
+    document.getElementById('recover-dismiss-btn').classList.remove('hidden');
+  } else {
+    if (prevRunning.recover && rv && rv.status_message) showToast(rv.status_message, !rv.cancelled);
+    rvCard.classList.add('hidden');
+  }
+  prevRunning.recover = Boolean(rv && rv.running);
+
+  const sb = st.active_scrub;
+  const sbCard = document.getElementById('scrub-card');
+  if (sb && sb.running) {
+    dismissedBanners.scrub = null;
+    sbCard.classList.remove('hidden');
+    document.getElementById('scrub-title').textContent = sb.status_message;
+    document.getElementById('scrub-meta').textContent = `${sb.percent.toFixed(1)}% | Stripes: ${sb.stripes_done}/${sb.stripes_total} | Verified: ${sb.blocks_verified} blk | Corrupt: ${sb.corrupt_found} | Healed: ${sb.blocks_healed}${sb.skipped_busy_stripes > 0 ? ` | Busy skipped: ${sb.skipped_busy_stripes}` : ''}`;
+    document.getElementById('scrub-bar-fill').style.width = `${Math.min(100, sb.percent).toFixed(1)}%`;
+    const sbCancelBtn = document.getElementById('scrub-cancel-btn');
+    sbCancelBtn.classList.toggle('hidden', Boolean(sb.cancelling));
+    sbCancelBtn.disabled = false;
+    sbCancelBtn.textContent = 'Cancel Scrub';
+    document.getElementById('scrub-dismiss-btn').classList.add('hidden');
+  } else if (sb && sb.last_error && dismissedBanners.scrub !== sb.status_message) {
+    if (prevRunning.scrub) showToast(sb.status_message, false);
+    sbCard.classList.remove('hidden');
+    document.getElementById('scrub-title').textContent = sb.status_message;
+    document.getElementById('scrub-meta').textContent = sb.last_error;
+    document.getElementById('scrub-cancel-btn').classList.add('hidden');
+    document.getElementById('scrub-dismiss-btn').classList.remove('hidden');
+  } else {
+    if (prevRunning.scrub && sb && sb.status_message) showToast(sb.status_message, !sb.cancelled);
+    sbCard.classList.add('hidden');
+  }
+  prevRunning.scrub = Boolean(sb && sb.running);
+
+  const dd = st.active_dedupe;
+  const ddCard = document.getElementById('dedupe-card');
+  if (dd && dd.running) {
+    dismissedBanners.dedupe = null;
+    ddCard.classList.remove('hidden');
+    document.getElementById('dedupe-title').textContent = dd.status_message;
+    document.getElementById('dedupe-meta').textContent = `${dd.percent.toFixed(1)}% | Groups: ${dd.groups_done}/${dd.groups_total} | ${dd.dry_run ? 'Exact' : 'Removed'}: ${dd.files_removed} (${fmtBytes(dd.bytes_reclaimed)}) | Conflicts: ${dd.conflicts_found}`;
+    document.getElementById('dedupe-bar-fill').style.width = `${Math.min(100, dd.percent).toFixed(1)}%`;
+    const ddCancelBtn = document.getElementById('dedupe-cancel-btn');
+    ddCancelBtn.classList.toggle('hidden', Boolean(dd.cancelling));
+    ddCancelBtn.disabled = false;
+    ddCancelBtn.textContent = 'Cancel Dedupe';
+    document.getElementById('dedupe-dismiss-btn').classList.add('hidden');
+  } else if (dd && dd.last_error && dismissedBanners.dedupe !== dd.status_message) {
+    if (prevRunning.dedupe) showToast(dd.status_message, false);
+    ddCard.classList.remove('hidden');
+    document.getElementById('dedupe-title').textContent = dd.status_message;
+    document.getElementById('dedupe-meta').textContent = dd.last_error;
+    document.getElementById('dedupe-cancel-btn').classList.add('hidden');
+    document.getElementById('dedupe-dismiss-btn').classList.remove('hidden');
+  } else {
+    if (prevRunning.dedupe && dd && dd.status_message) showToast(dd.status_message, !dd.cancelled);
+    ddCard.classList.add('hidden');
+  }
+  prevRunning.dedupe = Boolean(dd && dd.running);
+
+  const rb = st.active_rebalance;
+  const rbCard = document.getElementById('rebalance-card');
+  if (rb && rb.running) {
+    dismissedBanners.rebalance = null;
+    rbCard.classList.remove('hidden');
+    document.getElementById('rebalance-title').textContent = rb.status_message;
+    document.getElementById('rebalance-meta').textContent = `${rb.percent.toFixed(1)}% | Moves: ${rb.moves_done}/${rb.max_moves} (${rb.parity_chunks_moved}P / ${rb.data_chunks_moved}D) | Moved: ${fmtBytes(rb.bytes_moved)}`;
+    document.getElementById('rebalance-bar-fill').style.width = `${Math.min(100, rb.percent).toFixed(1)}%`;
+    const rbCancelBtn = document.getElementById('rebalance-cancel-btn');
+    rbCancelBtn.classList.toggle('hidden', Boolean(rb.cancelling));
+    rbCancelBtn.disabled = false;
+    rbCancelBtn.textContent = 'Cancel Rebalance';
+    document.getElementById('rebalance-dismiss-btn').classList.add('hidden');
+  } else if (rb && rb.last_error && dismissedBanners.rebalance !== rb.status_message) {
+    if (prevRunning.rebalance) showToast(rb.status_message, false);
+    rbCard.classList.remove('hidden');
+    document.getElementById('rebalance-title').textContent = rb.status_message;
+    document.getElementById('rebalance-meta').textContent = rb.last_error;
+    document.getElementById('rebalance-cancel-btn').classList.add('hidden');
+    document.getElementById('rebalance-dismiss-btn').classList.remove('hidden');
+  } else {
+    if (prevRunning.rebalance && rb && rb.status_message) showToast(rb.status_message, !rb.cancelled);
+    rbCard.classList.add('hidden');
+  }
+  prevRunning.rebalance = Boolean(rb && rb.running);
+
+  const anyRunning = Boolean((sc && sc.running) || (sy && sy.running) || (rv && rv.running) || (sb && sb.running) || (dd && dd.running) || (rb && rb.running));
+  if (anyRunning && !window._fastPoll) {
+    window._fastPoll = setInterval(refresh, 1000);
+  } else if (!anyRunning && window._fastPoll) {
+    clearInterval(window._fastPoll);
+    window._fastPoll = null;
+  }
+
+  // Disks table
+  document.getElementById('disk-count').textContent = st.disks.length;
+  const nowSec = Math.floor(Date.now() / 1000);
+  document.getElementById('disk-tbody').innerHTML = st.disks.map(d => {
+    const usedP = pct(d.total_bytes - d.free_bytes, d.total_bytes).toFixed(1);
+    const tempHtml = d.temperature_c !== null && d.temperature_c !== undefined
+      ? `<span class="mono" style="color:${d.temperature_c >= 55 ? 'var(--crit)' : d.temperature_c >= 45 ? 'var(--warn)' : 'var(--ok)'}; font-weight:600;">${d.temperature_c}&deg;C</span>`
+      : '<span class="mono" style="color:var(--muted)">—</span>';
+    const isScanning = sc && sc.running && sc.current_disk === d.name;
+    const overdue = !d.last_surface_scan_at || (nowSec - d.last_surface_scan_at >= 30 * 86400);
+    const scanBadge = d.missing
+      ? '<span class="badge b-crit">Disconnected</span>'
+      : isScanning
+        ? '<span class="badge b-warn">Scanning...</span>'
+        : (d.smart_health === 'CRITICAL' || d.surface_bad_sectors > 0)
+          ? '<span class="badge b-crit">At Risk</span>'
+          : overdue
+            ? '<span class="badge b-muted">Waiting to Scan</span>'
+            : '<span class="badge b-ok">Healthy</span>';
+    const stateHtml = d.missing
+      ? '<span class="badge b-crit">MISSING</span>'
+      : stateBadge(d.state);
+    const rowStyle = d.missing ? ' style="background:rgba(248,81,73,0.08);"' : '';
+    const safeName = d.name.replace(/'/g, "\\'");
+    const sep = isWin ? '\\' : '/';
+    const baseMount = d.mount_path.replace(/[\\/]+$/, '');
+    const fullDataPath = d.data_root_rel ? `${baseMount}${sep}${d.data_root_rel}` : `${d.mount_path} (root)`;
+    return `<tr${rowStyle}>
+      <td><strong>${d.name}</strong><div class="mono" style="color:var(--muted)">${fullDataPath}${d.device_path ? ` &middot; ${d.device_path}` : ''}</div>${d.missing ? '<div style="color:var(--crit); font-size:11px;">Drive path not found — physically missing or unplugged</div>' : ''}</td>
+      <td>${stateHtml}</td>
+      <td style="min-width:240px;">
+        ${stackedBarHtml(d.data_bytes, d.parity_bytes, d.parity_reserve_bytes || 0, d.other_bytes, d.total_bytes, true)}
+        <div class="mono" style="color:var(--muted); margin-top:3px;">
+          ${usedP}% | D:${fmtBytes(d.data_bytes)} P:${fmtBytes(d.parity_bytes + (d.parity_reserve_bytes || 0))} F:${fmtBytes(d.free_bytes)}
+        </div>
+      </td>
+      <td class="mono">${d.data_chunks}D / ${d.parity_chunks}P${d.unsynced_files > 0 ? `<div style="color:var(--warn)">${d.unsynced_files} unsynced (${fmtBytes(d.unsynced_bytes)})</div>` : ''}</td>
+      <td>
+        <div>${scanBadge}</div>
+        <div style="margin-top:3px;">Temp: ${tempHtml}</div>
+      </td>
+      <td class="mono">
+        <div>${fmtDaysAgo(d.last_surface_scan_at)}</div>
+        <div style="color:var(--muted)">Age: ${fmtAge(d.power_on_hours)}</div>
+      </td>
+      <td>
+        <button class="sm" onclick="openDiskDetails('${safeName}')">Details</button>
+        ${d.state === 'ACTIVE' ? `<button class="sm" title="Evacuate all pooled data & parity to other disks, then retire" onclick="drainDisk('${safeName}')">Drain</button>` : ''}
+        <button class="sm danger" title="Remove from pool without moving or deleting any files" onclick="detachDisk('${safeName}')">Detach</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  // Volumes table
+  document.getElementById('vol-tbody').innerHTML = st.volumes.length
+    ? st.volumes.map(v => `<tr>
+        <td><strong>${v.name}</strong></td>
+        <td class="mono">${v.subdir_prefix || '(pool root)'}</td>
+        <td class="mono">${v.quota_bytes ? fmtBytes(v.quota_bytes) : 'unbounded'}</td>
+        <td>${v.read_only ? '<span class="badge b-warn">RO</span>' : '<span class="badge b-ok">RW</span>'}</td>
+        <td class="mono">${v.placement_policy}</td>
+        <td><button class="sm" onclick="resizeQuota('${v.name}')">Set Quota</button></td>
+      </tr>`).join('')
+    : '<tr><td colspan="6" style="color:var(--muted)">No custom volumes defined (default whole-pool volume active).</td></tr>';
+
+  // Maintenance Disk Health & 30-Day Scrub Coverage Chart
+  const maintTbody = document.getElementById('maint-disk-tbody');
+  if (maintTbody) {
+    const scanIntervalDays = p.surface_scan_interval_days || 30;
+    const idleMinSecs = (p.disk_idle_minutes || 5) * 60;
+    maintTbody.innerHTML = st.disks.length
+      ? st.disks.map(d => {
+          const scrubPct = (d.scrub_pct_30d !== undefined ? d.scrub_pct_30d : 0);
+          const isScrubbingNow = sb && sb.running;
+          const scrubBadge = isScrubbingNow
+            ? '<span class="badge b-warn">Scrubbing...</span>'
+            : d.total_stripes_on_disk === 0
+              ? '<span class="badge b-muted">No Stripes</span>'
+              : scrubPct >= 100.0
+                ? '<span class="badge b-ok">Complete</span>'
+                : scrubPct === 0
+                  ? '<span class="badge b-muted">Not Scrubbed</span>'
+                  : '<span class="badge b-muted">Partial</span>';
+          const daysSinceScan = d.last_surface_scan_at
+            ? Math.floor((nowSec - d.last_surface_scan_at) / 86400)
+            : null;
+          const scanOverdue = daysSinceScan === null || daysSinceScan > scanIntervalDays;
+          const scanDaysHtml = daysSinceScan === null
+            ? `<span class="badge b-warn">Never</span>`
+            : `${daysSinceScan === 0 ? 'Today (0d)' : `${daysSinceScan}d`}${scanOverdue ? ' <span class="badge b-warn" title="Overdue — disk may have been busy">Overdue</span>' : ''}`;
+          const tempHtml = d.temperature_c !== null && d.temperature_c !== undefined
+            ? `<span class="mono" style="color:${d.temperature_c >= 55 ? 'var(--crit)' : d.temperature_c >= 45 ? 'var(--warn)' : 'var(--ok)'}; font-weight:600;">${d.temperature_c}&deg;C</span>`
+            : '<span class="mono" style="color:var(--muted)">—</span>';
+          const isScanning = sc && sc.running && sc.current_disk === d.name;
+          const isBusy = !d.missing && idleMinSecs > 0 && d.idle_secs < idleMinSecs;
+          const ioBadge = d.missing
+            ? '<span class="badge b-crit">Disconnected</span>'
+            : isScanning
+              ? '<span class="badge b-warn">Scanning</span>'
+              : isBusy
+                ? '<span class="badge b-warn">Busy (Deferred)</span>'
+                : '<span class="badge b-ok">Idle</span>';
+          return `<tr>
+            <td><strong>${d.name}</strong><div class="mono" style="color:var(--muted); font-size:11px;">${d.device_path || d.mount_path}</div></td>
+            <td>
+              <div class="bar-wrap" style="height:8px; margin-bottom:3px;"><div style="background:var(--data); height:100%; width:${Math.min(100, scrubPct).toFixed(1)}%;"></div></div>
+              <div class="mono" style="font-size:11px; color:var(--muted);">
+                ${scrubPct.toFixed(1)}% (${d.scrubbed_stripes_30d || 0}/${d.total_stripes_on_disk || 0} stripes) ${scrubBadge}
+              </div>
+            </td>
+            <td class="mono">${scanDaysHtml}</td>
+            <td>${tempHtml}</td>
+            <td>${healthBadge(d.smart_health)} <span class="mono" style="color:var(--muted); font-size:11px;">r:${d.reallocated_sectors} p:${d.pending_sectors} b:${d.surface_bad_sectors}</span></td>
+            <td class="mono">${fmtPowerOnYearsDays(d.power_on_hours)}</td>
+            <td>${ioBadge}</td>
+          </tr>`;
+        }).join('')
+      : '<tr><td colspan="7" style="color:var(--muted)">No disks registered in pool.</td></tr>';
+  }
+
+  // Maintenance schedule form defaults (skip if user is currently editing an input)
+  const cvmSel = document.getElementById('cvm-mount-sel');
+  const cvmEd = document.getElementById('cvm-editor');
+  const cvmEmpty = document.getElementById('cvm-empty');
+  if (cvmSel && cvmEd && cvmEmpty) {
+    const customMounts = (st.active_mounts || []).filter(m => m.is_custom_volume);
+    if (customMounts.length === 0) {
+      cvmSel.innerHTML = '<option value="">(none mounted)</option>';
+      cvmEd.classList.add('hidden');
+      cvmEmpty.classList.remove('hidden');
+    } else {
+      const prev = cvmSel.value;
+      cvmSel.innerHTML = customMounts.map(m => `<option value="${m.mount_point}">${m.mount_point} (${m.volume_name})</option>`).join('');
+      if (prev && customMounts.some(m => m.mount_point === prev)) cvmSel.value = prev;
+      cvmEd.classList.remove('hidden');
+      cvmEmpty.classList.add('hidden');
+      if (document.activeElement !== cvmEd) {
+        const cur = customMounts.find(m => m.mount_point === cvmSel.value) || customMounts[0];
+        if (cur && cur.custom_config_text && (!cvmEd.value || cvmEd.dataset.mp !== cur.mount_point)) {
+          cvmEd.value = cur.custom_config_text;
+          cvmEd.dataset.mp = cur.mount_point;
+        }
+      }
+    }
+  }
+
+  const setIfIdle = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el && val !== undefined) el.value = val;
+  };
+  setIfIdle('mc-scan-days', p.surface_scan_interval_days);
+  setIfIdle('mc-max-scans', p.max_concurrent_surface_scans);
+  setIfIdle('mc-smart-hrs', p.smart_check_interval_hours);
+  setIfIdle('mc-scrub-pct', p.daily_scrub_pct);
+  setIfIdle('mc-idle-min', p.disk_idle_minutes);
+
+  // Populate Database Backup Copies card (without clobbering unsaved user edits)
+  if (p.db_backups) {
+    const hint = document.getElementById('dbb-default-hint');
+    if (hint) hint.textContent = `(default: ${p.db_backups.default_copies})`;
+    const stEl = document.getElementById('dbb-status');
+    if (stEl) {
+      if (p.db_backups.last_backup_at) {
+        const dt = new Date(p.db_backups.last_backup_at * 1000).toLocaleString();
+        stEl.textContent = `Last backup (${dt}): ${p.db_backups.last_backup_status || 'OK'}`;
+      } else if (p.db_backups.effective_copies === 0) {
+        stEl.textContent = 'Automatic database backups are disabled (0 copies).';
+      } else {
+        stEl.textContent = 'No database backups written yet. Choose destination folders above, save, and run Backup Now (or wait for next parity sync).';
+      }
+    }
+    if (!dbBackupDirty) {
+      const cIn = document.getElementById('dbb-copies');
+      const fullChk = document.getElementById('dbb-full');
+      if (cIn && document.activeElement !== cIn) {
+        cIn.value = p.db_backups.effective_copies;
+      }
+      if (fullChk && document.activeElement !== fullChk) {
+        fullChk.checked = Boolean(p.db_backups.include_block_hashes);
+      }
+      const serverPaths = p.db_backups.paths || [];
+      renderDbBackupPickers(p.db_backups.effective_copies, serverPaths);
+    }
+  }
+
+  // Populate Automatic Parity Sync Schedule card (without clobbering unsaved edits)
+  if (p.auto_sync && !autoSyncDirty) {
+    const sc = (p.auto_sync.scheme || 'INACTIVITY').toUpperCase();
+    setIfIdle('as-scheme', sc);
+    setIfIdle('as-inact-min', p.auto_sync.inactivity_minutes ?? 15);
+    const hh = String(p.auto_sync.daily_hour ?? 3).padStart(2, '0');
+    const mm = String(p.auto_sync.daily_minute ?? 0).padStart(2, '0');
+    setIfIdle('as-daily-time', `${hh}:${mm}`);
+    setIfIdle('as-int-hrs', p.auto_sync.interval_hours ?? 6);
+    setIfIdle('as-int-min', p.auto_sync.interval_minutes ?? 0);
+    setIfIdle('as-thresh-gib', p.auto_sync.threshold_gib ?? 20);
+    updateAutoSyncVisibility(sc);
+  }
+
+  // Settings & Maintenance defaults (only update inputs when user isn't actively editing them)
+  setIfIdle('s-fill', p.default_max_fill_pct);
+  setIfIdle('s-excludes', (p.excludes || []).join('\n'));
+  if (p.notifications) {
+    setIfIdle('n-min-sev', p.notifications.min_severity || 'CRITICAL');
+    setIfIdle('n-webhook', p.notifications.webhook_url || '');
+    setIfIdle('n-smtp-host', p.notifications.smtp_host || '');
+    setIfIdle('n-smtp-port', p.notifications.smtp_port || 587);
+    setIfIdle('n-smtp-user', p.notifications.smtp_user || '');
+    setIfIdle('n-smtp-from', p.notifications.smtp_from || '');
+    setIfIdle('n-smtp-to', p.notifications.smtp_to || '');
+    setIfIdle('n-cmd', p.notifications.custom_command || '');
+    const passEl = document.getElementById('n-smtp-pass');
+    if (passEl) passEl.placeholder = p.notifications.smtp_pass_set ? '•••••••• (saved; leave blank to keep)' : 'App Password or SMTP password';
+  }
+  const pInput = document.getElementById('op-new-p');
+  if (document.activeElement !== pInput) {
+    pInput.value = p.parity_shards;
+  }
+  const logMaxIn = document.getElementById('log-max-input');
+  if (logMaxIn && document.activeElement !== logMaxIn) {
+    logMaxIn.value = st.log_max_entries || 500;
+  }
+  renderLogs();
+
+  // Populate Recover Failed Disk & Preferred Dedupe Disk dropdowns with all known disks
+  const recSel = document.getElementById('op-rec-disk');
+  if (recSel) {
+    const prevRec = recSel.value;
+    recSel.innerHTML = st.disks.length
+      ? st.disks.map(d => `<option value="${d.name}">${d.name} (${d.state})</option>`).join('')
+      : '<option value="">(no disks in pool)</option>';
+    if (prevRec && st.disks.some(d => d.name === prevRec)) recSel.value = prevRec;
+  }
+  const ddDiskSel = document.getElementById('op-dedupe-disk');
+  if (ddDiskSel) {
+    const prevDd = ddDiskSel.value;
+    ddDiskSel.innerHTML = st.disks.length
+      ? st.disks.map(d => `<option value="${d.name}">${d.name} (${d.state})</option>`).join('')
+      : '<option value="">(no disks in pool)</option>';
+    if (prevDd && st.disks.some(d => d.name === prevDd)) ddDiskSel.value = prevDd;
+  }
+
+  // Duplicate file paths notice (Overview + Maintenance summary)
+  const dupCount = p.duplicate_paths || 0;
+  const dupExtra = p.duplicate_extra_bytes || 0;
+  const dupNotice = document.getElementById('dup-notice');
+  if (dupNotice) {
+    if (dupCount > 0) {
+      dupNotice.classList.remove('hidden');
+      dupNotice.style.display = 'flex';
+      document.getElementById('dup-notice-text').textContent =
+        `${dupCount.toLocaleString()} duplicate file path(s) detected across multiple disks (~${fmtBytes(dupExtra)} extra).`;
+    } else {
+      dupNotice.classList.add('hidden');
+      dupNotice.style.display = 'none';
+    }
+  }
+  const ddSum = document.getElementById('dedupe-summary');
+  if (ddSum) {
+    ddSum.innerHTML = dupCount > 0
+      ? `<strong style="color:var(--warn)">${dupCount.toLocaleString()} duplicate file path(s)</strong> found across multiple disks (~${fmtBytes(dupExtra)} reclaimable). Every candidate is verified byte-for-byte with BLAKE3 before deletion; conflicting files are never deleted.`
+      : `<span style="color:var(--ok)">No duplicate file paths detected across pool disks.</span>`;
+  }
+}
+
+let dbBackupDirty = false;
+let dbBackupCachedPaths = [];
+
+function readCurrentDbBackupPaths() {
+  const inputs = document.querySelectorAll('#dbb-pickers input[data-dbb-idx]');
+  inputs.forEach(inp => {
+    const idx = parseInt(inp.dataset.dbbIdx, 10);
+    if (!Number.isNaN(idx)) dbBackupCachedPaths[idx] = inp.value;
+  });
+}
+
+function renderDbBackupPickers(count, initialPaths) {
+  const container = document.getElementById('dbb-pickers');
+  if (!container) return;
+  const n = Math.max(0, Math.min(16, parseInt(count, 10) || 0));
+  if (Array.isArray(initialPaths)) {
+    for (let i = 0; i < initialPaths.length; i++) {
+      dbBackupCachedPaths[i] = initialPaths[i] || '';
+    }
+  }
+  // Avoid rebuilding DOM if already showing exact count & values while user is typing
+  const existing = container.querySelectorAll('input[data-dbb-idx]');
+  if (existing.length === n) {
+    let focused = false;
+    existing.forEach(inp => { if (document.activeElement === inp) focused = true; });
+    if (focused) return;
+    let allSame = true;
+    existing.forEach((inp, i) => {
+      if (inp.value !== (dbBackupCachedPaths[i] || '')) allSame = false;
+    });
+    if (allSame) return;
+  }
+  if (n === 0) {
+    container.innerHTML = '<div style="color:var(--muted); font-size:12px;">0 backup copies selected — automatic database backups are disabled.</div>';
+    return;
+  }
+  let html = '';
+  for (let i = 0; i < n; i++) {
+    const val = (dbBackupCachedPaths[i] || '').replace(/"/g, '&quot;');
+    html += `
+      <div style="display:flex; gap:6px; align-items:center;">
+        <span style="min-width:62px; font-size:12px; color:var(--muted);">Copy #${i + 1}</span>
+        <input id="dbb-path-${i}" data-dbb-idx="${i}" value="${val}" placeholder="Select a folder on physical disk #${i + 1} (outside pool data dir)..." style="flex:1;" oninput="dbBackupDirty = true; dbBackupCachedPaths[${i}] = this.value;" />
+        <button class="sm" type="button" onclick="pickDbBackupFolder(${i})">Browse...</button>
+      </div>`;
+  }
+  container.innerHTML = html;
+}
+
+function onDbBackupCountChanged() {
+  dbBackupDirty = true;
+  readCurrentDbBackupPaths();
+  const c = parseInt(document.getElementById('dbb-copies').value, 10);
+  renderDbBackupPickers(Number.isNaN(c) ? 0 : c, null);
+}
+
+function pickDbBackupFolder(idx) {
+  const inp = document.getElementById(`dbb-path-${idx}`);
+  const cur = inp ? inp.value.trim() : '';
+  openFsBrowser('dir', cur, `Select Folder for DB Backup Copy #${idx + 1}`, (p) => {
+    if (inp) inp.value = p;
+    dbBackupCachedPaths[idx] = p;
+    dbBackupDirty = true;
+  });
+}
+
+async function saveDbBackupConfig() {
+  readCurrentDbBackupPaths();
+  const count = Math.max(0, Math.min(16, parseInt(document.getElementById('dbb-copies').value, 10) || 0));
+  const paths = [];
+  for (let i = 0; i < count; i++) {
+    const inp = document.getElementById(`dbb-path-${i}`);
+    paths.push(inp ? inp.value.trim() : (dbBackupCachedPaths[i] || '').trim());
+  }
+  const include_block_hashes = document.getElementById('dbb-full').checked;
+  const res = await postAction('/api/db-backups/config', {
+    copy_count: count,
+    paths,
+    include_block_hashes
+  }, 'Saving DB backup settings...');
+  if (res && res.ok) {
+    dbBackupDirty = false;
+    await refresh();
+  }
+}
+
+async function runDbBackupNow() {
+  if (dbBackupDirty) {
+    await saveDbBackupConfig();
+  }
+  await postAction('/api/db-backups/run', {}, 'Writing database backup copies (one at a time)...');
+}
+
+function pickDbRestoreFile() {
+  const inp = document.getElementById('dbb-restore-path');
+  const cur = inp ? inp.value.trim() : '';
+  openFsBrowser('file', cur, 'Select Backup Database File (.db)', (p) => {
+    if (inp) inp.value = p;
+  });
+}
+
+let fsBrowserState = { mode: 'dir', currentPath: '', parentPath: null, onSelect: null };
+
+function openFsBrowser(mode, initialPath, title, onSelect) {
+  fsBrowserState = { mode, currentPath: '', parentPath: null, onSelect };
+  document.getElementById('fs-modal-title').textContent = title || (mode === 'file' ? 'Select File' : 'Select Folder');
+  document.getElementById('fs-select-btn').classList.toggle('hidden', mode !== 'dir');
+  document.getElementById('fs-mkdir-btn').classList.toggle('hidden', mode !== 'dir');
+  document.getElementById('fs-hint').textContent = mode === 'file'
+    ? 'Click a folder to open it, or click a file to select it.'
+    : 'Navigate to a folder (or jump to a Pool Disk) and click "Select This Folder".';
+  document.getElementById('fs-modal-bg').classList.remove('hidden');
+
+  // If initialPath looks like a file path, start in its parent directory
+  let startDir = (initialPath || '').trim();
+  if (mode === 'file' && startDir) {
+    const sep = Math.max(startDir.lastIndexOf('\\'), startDir.lastIndexOf('/'));
+    if (sep > 0) startDir = startDir.slice(0, sep);
+  }
+  fsBrowseTo(startDir);
+}
+
+function closeFsBrowser() {
+  document.getElementById('fs-modal-bg').classList.add('hidden');
+}
+
+function fsBrowseUp() {
+  if (fsBrowserState.parentPath !== null && fsBrowserState.parentPath !== undefined) {
+    fsBrowseTo(fsBrowserState.parentPath);
+  } else {
+    fsBrowseTo('');
+  }
+}
+
+async function fsBrowseTo(path) {
+  const listEl = document.getElementById('fs-list');
+  listEl.innerHTML = '<div style="padding:10px; color:var(--muted); font-size:12px;">Loading...</div>';
+  try {
+    const url = `/api/fs/browse?mode=${encodeURIComponent(fsBrowserState.mode)}&path=${encodeURIComponent(path || '')}`;
+    const r = await fetch(url);
+    const data = await r.json();
+    if (!data.ok) {
+      // If initial path didn't exist, fall back cleanly to drive roots
+      if (path) {
+        return fsBrowseTo('');
+      }
+      listEl.innerHTML = `<div style="padding:10px; color:var(--crit); font-size:12px;">${data.message || 'Cannot read directory'}</div>`;
+      return;
+    }
+    fsBrowserState.currentPath = data.current_path || '';
+    fsBrowserState.parentPath = data.parent_path;
+    document.getElementById('fs-cur-path').value = fsBrowserState.currentPath;
+    document.getElementById('fs-up-btn').disabled = !fsBrowserState.currentPath;
+    document.getElementById('fs-select-btn').disabled = !fsBrowserState.currentPath;
+    document.getElementById('fs-mkdir-btn').disabled = !fsBrowserState.currentPath;
+
+    // Render quick-jump pool disk shortcuts
+    const scEl = document.getElementById('fs-shortcuts');
+    if (data.shortcuts && data.shortcuts.length > 0) {
+      scEl.innerHTML = '<span style="color:var(--muted); font-size:11px; align-self:center; margin-right:2px;">Pool Disks:</span>' +
+        data.shortcuts.map(s => {
+          const safePath = s.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          return `<button class="sm" type="button" style="font-size:11px; padding:2px 7px;" title="${s.path}" onclick="fsBrowseTo('${safePath}')">${s.name}</button>`;
+        }).join('');
+    } else {
+      scEl.innerHTML = '';
+    }
+
+    if (!data.entries || data.entries.length === 0) {
+      listEl.innerHTML = '<div style="padding:10px; color:var(--muted); font-size:12px;">(Empty folder)</div>';
+      return;
+    }
+
+    listEl.innerHTML = data.entries.map(e => {
+      const safePath = e.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      const icon = e.is_dir ? '📁' : '📄';
+      const right = e.is_dir
+        ? (e.label ? `<span style="color:var(--muted); font-size:11px;">${e.label}</span>` : '')
+        : `<span style="color:var(--muted); font-size:11px;">${fmtBytes(e.size_bytes)}</span>`;
+      const click = e.is_dir
+        ? `fsBrowseTo('${safePath}')`
+        : `fsSelectFile('${safePath}')`;
+      return `<div onclick="${click}" style="display:flex; justify-content:space-between; align-items:center; padding:6px 8px; border-radius:4px; cursor:pointer; font-size:13px;" onmouseover="this.style.background='#1c2635'" onmouseout="this.style.background='transparent'"><span>${icon} ${e.name}</span>${right}</div>`;
+    }).join('');
+  } catch (e) {
+    listEl.innerHTML = `<div style="padding:10px; color:var(--crit); font-size:12px;">Browse failed: ${e}</div>`;
+  }
+}
+
+function fsSelectFile(path) {
+  closeFsBrowser();
+  if (fsBrowserState.onSelect) fsBrowserState.onSelect(path);
+}
+
+function fsConfirmCurrentDir() {
+  if (!fsBrowserState.currentPath) {
+    showToast('Navigate into a drive or folder first.', false);
+    return;
+  }
+  const chosen = fsBrowserState.currentPath;
+  closeFsBrowser();
+  if (fsBrowserState.onSelect) fsBrowserState.onSelect(chosen);
+}
+
+async function fsCreateFolder() {
+  if (!fsBrowserState.currentPath) return;
+  const name = prompt(`Create a new folder inside:\n${fsBrowserState.currentPath}\n\nFolder name:`, 'NIFSBackup');
+  if (!name || !name.trim()) return;
+  const sep = fsBrowserState.currentPath.includes('\\') ? '\\' : '/';
+  const base = fsBrowserState.currentPath.replace(/[\\/]+$/, '');
+  const full = `${base}${sep}${name.trim()}`;
+  const res = await postAction('/api/fs/mkdir', { path: full }, 'Creating folder...');
+  if (res && res.ok) {
+    fsBrowseTo(full);
+  }
+}
+
+async function restoreDbFromBackup() {
+  const path = document.getElementById('dbb-restore-path').value.trim();
+  if (!path) {
+    showToast('Please select or enter the path to a backup .db file first.', false);
+    return;
+  }
+  if (!confirm(`Restore the active NIFS database from:\n\n${path}\n\nThis will replace the current live database contents with the backup. Continue?`)) {
+    return;
+  }
+  const res = await postAction('/api/db-backups/restore', { backup_path: path }, 'Validating and restoring database...');
+  if (res && res.ok) {
+    dbBackupDirty = false;
+    await refresh();
+  }
+}
+
+let autoSyncDirty = false;
+
+function updateAutoSyncVisibility(scheme) {
+  const sc = (scheme || 'INACTIVITY').toUpperCase();
+  const inact = document.getElementById('as-opt-inactivity');
+  const thresh = document.getElementById('as-opt-threshold');
+  const daily = document.getElementById('as-opt-daily');
+  const intv = document.getElementById('as-opt-interval');
+  if (inact) inact.classList.toggle('hidden', sc !== 'INACTIVITY');
+  if (thresh) thresh.classList.toggle('hidden', sc !== 'THRESHOLD_OR_DAILY');
+  if (daily) daily.classList.toggle('hidden', sc !== 'DAILY' && sc !== 'THRESHOLD_OR_DAILY');
+  if (intv) intv.classList.toggle('hidden', sc !== 'INTERVAL');
+}
+
+function onAutoSyncSchemeChanged() {
+  autoSyncDirty = true;
+  const sel = document.getElementById('as-scheme');
+  if (sel) updateAutoSyncVisibility(sel.value);
+}
+
+async function saveAutoSyncConfig() {
+  const scheme = (document.getElementById('as-scheme').value || 'INACTIVITY').toUpperCase();
+  const inactivity_minutes = Math.max(0, Math.min(1440, parseInt(document.getElementById('as-inact-min').value, 10) || 0));
+  const timeStr = (document.getElementById('as-daily-time').value || '03:00').split(':');
+  const daily_hour = Math.max(0, Math.min(23, parseInt(timeStr[0], 10) || 0));
+  const daily_minute = Math.max(0, Math.min(59, parseInt(timeStr[1], 10) || 0));
+  const interval_hours = Math.max(0, Math.min(720, parseInt(document.getElementById('as-int-hrs').value, 10) || 0));
+  const interval_minutes = Math.max(0, Math.min(59, parseInt(document.getElementById('as-int-min').value, 10) || 0));
+  const threshold_gib = Math.max(1, Math.min(100000, parseInt(document.getElementById('as-thresh-gib').value, 10) || 20));
+
+  const res = await postAction('/api/auto-sync/config', {
+    scheme,
+    inactivity_minutes,
+    daily_hour,
+    daily_minute,
+    interval_hours,
+    interval_minutes,
+    threshold_gib
+  }, 'Saving auto-sync schedule...');
+  if (res && res.ok) {
+    autoSyncDirty = false;
+    await refresh();
+  }
+}
+
+async function pauseSync() {
+  const mins = parseInt(document.getElementById('op-sync-pause-dur').value, 10) || 0;
+  await postAction('/api/actions/sync/pause', { minutes: mins }, 'Pausing parity syncs...');
+}
+
+async function resumeSync() {
+  await postAction('/api/actions/sync/resume', {}, 'Resuming parity syncs...');
+}
+
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

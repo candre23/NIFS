@@ -1,0 +1,32 @@
+﻿[workspace]
+resolver = "2"
+members = [
+    "crates/nifs-core",
+    "crates/nifs-vfs",
+    "crates/nifs-web",
+    "crates/nifs-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+repository = "https://github.com/candre23/NIFS"
+
+[workspace.dependencies]
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+rand = "0.8"
+rayon = "1.10"
+reed-solomon-erasure = "6"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+winfsp = "0.12"

@@ -1,0 +1,19 @@
+﻿[package]
+name = "nifs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "nifs"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+nifs-core = { path = "../nifs-core" }
+nifs-vfs = { path = "../nifs-vfs" }
+nifs-web = { path = "../nifs-web" }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { workspace = true, features = ["delayload", "system"] }
