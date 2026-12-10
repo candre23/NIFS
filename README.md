@@ -1,4 +1,4 @@
-# NIFS — NIFS Isn't a File System
+# NIFS Isn't a File System
 
 **NIFS** is a free, public-domain, cross-platform **disk pooling, distributed snapshot-parity, and disk health monitoring** tool written in Rust.
 
