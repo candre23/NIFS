@@ -19,7 +19,8 @@ Drop any mix of drives into one pool, mount it as a single drive letter or folde
 
 <img width="1341" height="901" alt="Screenshot 2026-12-08 162816" src="https://github.com/user-attachments/assets/592cdb4f-b4f2-457e-b511-cbfce2f53130" />
 
-<img width="1333" height="947" alt="Screenshot 2026-12-08 162926" src="https://github.com/user-attachments/assets/6c2ac9e7-17f8-42c3-8714-658d86f253c1" />
+<img width="1264" height="975" alt="Screenshot 2026-12-10 095720" src="https://github.com/user-attachments/assets/79405477-f80b-44e7-88c3-94af7680632c" />
+
 
 ---
 ## Why NIFS?
@@ -37,6 +38,8 @@ Drop any mix of drives into one pool, mount it as a single drive letter or folde
 | **Built-in Web UI, health & alerts** | **Yes** — all in one binary | Separate paid apps + manual scripts | Yes | Yes (via TrueNAS) |
 
 **When to choose ZFS instead:** NIFS is built for media libraries, archives, and bulk home-server storage. If you need real-time block-level protection for high-IOPS databases or VM disks, ZFS is the better tool.
+
+**When to choose Windows Storage Spaces instead:** When you hate yourself and you hate your data even more.
 
 ---
 
@@ -104,9 +107,17 @@ cargo build --release --bin nifs
 
 ---
 
+## Project status
+
+Software is considered feature-complete and reasonably well tested on windows.  It runs on linux, but has not been thoroughly tested.  PRs welcome.
+
+---
+
 ## AI \& Safety Disclaimer
 
 The code and documentation included in this project is primarily vibeslop. The human writing this sentence in particular can barely code and doesn't really understand how any of this works. It Works On My Machine and hasn't caused my genitals to explode, but your mileage may vary. I make absolutely no guarantee as to the safety or security of the contents of this project. Use at your own risk. Or don't.
+
+---
 
 ## License
 
