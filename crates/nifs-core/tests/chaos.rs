@@ -750,3 +750,68 @@ fn chaos_same_disk_dir_move_and_file_rename_are_zero_recalc_and_recoverable() {
     assert_eq!(rec.files_restored, 1);
     assert_eq!(fs::read(rec_dir.join("important.mkv")).unwrap(), victim_payload);
 }
+
+#[test]
+fn chaos_incremental_block_range_sync_after_delete_and_append() {
+    // 4 disks, K=2, P=2, chunk_size=1 MiB, block_size=64 KiB -> 16 blocks per full chunk.
+    let root = TempDir::new().unwrap();
+    let db_path = root.path().join("inc_blocks.db");
+    let mut cfg = PoolConfig::new("inc_pool", 2, 2).unwrap();
+    cfg.chunk_size = 1024 * 1024;
+    cfg.block_size = 64 * 1024;
+
+    let pool = NifsPool::init(&db_path, cfg).unwrap();
+    let mut dirs = Vec::new();
+    for i in 0..4 {
+        let d = root.path().join(format!("disk_{i}"));
+        fs::create_dir_all(&d).unwrap();
+        pool.add_disk(&format!("disk_{i}"), &d, Some(""), 16 * 1024 * 1024, Some(92.0))
+            .unwrap();
+        dirs.push(d);
+    }
+
+    // Populate disk_0 with 10 files of 64 KiB each (10 blocks) and disk_1 with 10 files (10 blocks).
+    for j in 0..10 {
+        fs::write(dirs[0].join(format!("a_{j}.bin")), vec![(j as u8).wrapping_add(1); 64 * 1024]).unwrap();
+        fs::write(dirs[1].join(format!("b_{j}.bin")), vec![(j as u8).wrapping_add(100); 64 * 1024]).unwrap();
+    }
+
+    let initial = pool.sync().unwrap();
+    assert_eq!(initial.sync.stripes_synced, 1);
+    assert_eq!(initial.sync.blocks_encoded, 10, "initial sync should encode all 10 blocks");
+
+    // 1. Delete ONE middle file (a_3.bin, 1 block) on disk_0 -> incremental sync MUST encode ONLY ~1 block!
+    fs::remove_file(dirs[0].join("a_3.bin")).unwrap();
+    let del_rep = pool.sync().unwrap();
+    assert_eq!(del_rep.scan.deleted_files, 1);
+    assert_eq!(del_rep.sync.stripes_synced, 1);
+    assert!(
+        del_rep.sync.blocks_encoded <= 2,
+        "deleting 1 block should use incremental block-range sync, not full 10-block sync (encoded {})",
+        del_rep.sync.blocks_encoded
+    );
+    assert_eq!(pool.scrub(false).unwrap().corrupt_blocks_found, 0);
+
+    // 2. Append ONE new 64 KiB file on disk_0 (grows stripe from 10 -> 11 blocks) -> incremental sync encodes ONLY ~1 block!
+    let new_payload = vec![0xEEu8; 64 * 1024];
+    fs::write(dirs[0].join("a_new.bin"), &new_payload).unwrap();
+    let add_rep = pool.sync().unwrap();
+    assert_eq!(add_rep.scan.new_files, 1);
+    assert_eq!(add_rep.sync.stripes_synced, 1);
+    assert!(
+        add_rep.sync.blocks_encoded <= 2,
+        "appending 1 block should use incremental block-range sync (encoded {})",
+        add_rep.sync.blocks_encoded
+    );
+    assert_eq!(pool.scrub(false).unwrap().corrupt_blocks_found, 0);
+
+    // 3. Wipe disk_0 completely and recover it from parity -> all 10 surviving files must match byte-for-byte!
+    fs::remove_dir_all(&dirs[0]).unwrap();
+    let rec_dir = root.path().join("recovered_d0");
+    let rec = pool.recover_disk_by_name("disk_0", &[], &rec_dir).unwrap();
+    assert_eq!(rec.files_restored, 10);
+    assert_eq!(fs::read(rec_dir.join("a_new.bin")).unwrap(), new_payload);
+    assert_eq!(fs::read(rec_dir.join("a_0.bin")).unwrap(), vec![1u8; 64 * 1024]);
+    assert_eq!(fs::read(rec_dir.join("a_9.bin")).unwrap(), vec![10u8; 64 * 1024]);
+    assert!(!rec_dir.join("a_3.bin").exists());
+}

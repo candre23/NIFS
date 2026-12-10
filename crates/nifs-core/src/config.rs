@@ -185,6 +185,11 @@ pub struct PoolConfig {
     /// Minutes a disk must be read+write idle before background scan/scrub starts or resumes (default: 5).
     #[serde(default = "default_disk_idle_minutes")]
     pub disk_idle_minutes: u32,
+    /// Minutes an HDD must be read+write idle before NIFS puts it into standby via `smartctl`
+    /// (`0` = disabled / OS-managed). Recommended: disable Windows disk spin-down (`powercfg /change disk-timeout-ac 0`)
+    /// when enabling this on large SAS expanders so NIFS controls staggered spin-up.
+    #[serde(default)]
+    pub idle_spindown_minutes: u32,
     /// Outbound alert notification settings (Webhook, SMTP Email, Custom Command).
     #[serde(default)]
     pub notifications: NotificationConfig,
@@ -243,6 +248,7 @@ impl PoolConfig {
             smart_check_interval_hours: default_smart_check_interval_hours(),
             daily_scrub_pct: default_daily_scrub_pct(),
             disk_idle_minutes: default_disk_idle_minutes(),
+            idle_spindown_minutes: 0,
             notifications: NotificationConfig::default(),
             db_backups: DbBackupConfig::default(),
             auto_sync: AutoSyncConfig::default(),

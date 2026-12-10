@@ -47,7 +47,7 @@ where
 
     on_progress(0, total, "starting parallel scan...", 0);
 
-    let concurrency = total.min(12);
+    let concurrency = total.min(4);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Vec<(String, u64, i64)>>)>();
 

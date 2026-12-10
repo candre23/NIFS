@@ -246,21 +246,26 @@ where
 
     // 1. Handle DELETED and MODIFIED files first (indexed query — never scans millions of CLEAN files!)
     let del_and_mod = db.list_files_by_states(&[FileState::Deleted, FileState::Modified])?;
+    let bs = cfg.block_size.max(1);
     for f in del_and_mod {
         match f.state {
             FileState::Deleted => {
-                let affected = db.delete_extents_for_file(f.file_id)?;
-                for sid in affected {
-                    db.set_stripe_state(sid, StripeState::Dirty)?;
+                let affected = db.delete_extents_for_file_with_ranges(f.file_id)?;
+                for (sid, chunk_off, len) in affected {
+                    let start_blk = chunk_off / bs;
+                    let end_blk = (chunk_off.saturating_add(len)).div_ceil(bs);
+                    db.mark_stripe_range_dirty(sid, start_blk, end_blk)?;
                     dirty_set.insert(sid);
                 }
                 db.delete_file_record(f.file_id)?;
                 report.files_removed += 1;
             }
             FileState::Modified => {
-                let affected = db.delete_extents_for_file(f.file_id)?;
-                for sid in affected {
-                    db.set_stripe_state(sid, StripeState::Dirty)?;
+                let affected = db.delete_extents_for_file_with_ranges(f.file_id)?;
+                for (sid, chunk_off, len) in affected {
+                    let start_blk = chunk_off / bs;
+                    let end_blk = (chunk_off.saturating_add(len)).div_ceil(bs);
+                    db.mark_stripe_range_dirty(sid, start_blk, end_blk)?;
                     dirty_set.insert(sid);
                 }
             }
@@ -338,7 +343,9 @@ where
             let new_used = offset_in_chunk + aligned_take;
             db.update_chunk_used_bytes(chunk.chunk_id, new_used)?;
 
-            db.set_stripe_state(chunk.stripe_id, StripeState::Dirty)?;
+            let start_blk = offset_in_chunk / bs;
+            let end_blk = (offset_in_chunk.saturating_add(aligned_take)).div_ceil(bs);
+            db.mark_stripe_range_dirty(chunk.stripe_id, start_blk, end_blk)?;
             dirty_set.insert(chunk.stripe_id);
 
             file_offset += take;

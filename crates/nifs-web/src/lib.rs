@@ -44,6 +44,9 @@ pub fn serve_web(db_path: PathBuf, bind_addr: &str) -> io::Result<()> {
         db_path.clone(),
         Arc::clone(&mounts),
         Arc::clone(&syncs),
+        Arc::clone(&scans),
+        Arc::clone(&scrubs),
+        Arc::clone(&recovers),
         Arc::clone(&auto_sync_stop),
     );
 
@@ -131,6 +134,9 @@ impl WebServerHandle {
             db_path.clone(),
             Arc::clone(&mounts),
             Arc::clone(&syncs),
+            Arc::clone(&scans),
+            Arc::clone(&scrubs),
+            Arc::clone(&recovers),
             Arc::clone(&stop),
         );
 

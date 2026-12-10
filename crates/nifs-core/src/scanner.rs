@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -177,6 +177,276 @@ where
         || false,
         |b, bad, _paused| on_progress(b, bad),
     )
+}
+
+/// Directive returned by the scanner's pause/yield predicate during a resumable surface scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPauseAction {
+    /// Continue scanning normally.
+    Continue,
+    /// Pool-wide pause (e.g., parity sync or scrub is active): save checkpoint and wait in place
+    /// until the pool-wide activity finishes, then resume right where we left off.
+    PauseWait,
+    /// Single-disk busy (another process is reading/writing this specific disk): save checkpoint
+    /// and yield this disk immediately so the worker thread can switch to another idle disk.
+    YieldDisk,
+}
+
+/// Completion state of a resumable surface scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceScanOutcome {
+    /// Full scan completed (`last_surface_scan_at` recorded, checkpoint reset to 0).
+    Completed,
+    /// Yielded because this individual disk became busy (checkpoint saved; will resume first when idle).
+    YieldedBusy,
+    /// Cancelled by the user (checkpoint saved so a future scan can still resume if desired).
+    Cancelled,
+}
+
+/// Resumable, checkpointed surface scan with distinct pool-wide pause vs. single-disk yield:
+/// - Resumes from `resume_offset` (aligned to 1 MiB for raw devices, or deterministic sorted
+///   file walk for file-surface fallback).
+/// - Periodically persists progress every 256 MiB and immediately on pause/yield/cancel so
+///   partially scanned disks NEVER lose their progress.
+pub fn surface_scan_disk_resumable<B, F>(
+    db: &MetadataDb,
+    disk: &DiskRecord,
+    raw_device_path: Option<&str>,
+    resume_offset: u64,
+    initial_bad_sectors: u64,
+    max_bytes: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    pause_action: B,
+    mut on_progress: F,
+) -> Result<(SurfaceScanResult, SurfaceScanOutcome)>
+where
+    B: Fn() -> ScanPauseAction,
+    F: FnMut(u64, u64, bool),
+{
+    const BUF_SIZE: usize = 1024 * 1024; // 1 MiB sequential read buffer
+    const CHECKPOINT_STEP: u64 = 256 * 1024 * 1024; // Persist progress every 256 MiB
+    let mut buf = vec![0u8; BUF_SIZE];
+    let aligned_start = (resume_offset / (BUF_SIZE as u64)) * (BUF_SIZE as u64);
+    let mut bytes_read = aligned_start;
+    let mut last_checkpoint = aligned_start;
+    let mut unreadable_blocks = initial_bad_sectors;
+    let mut outcome = SurfaceScanOutcome::Completed;
+
+    let mut save_ckpt = |bytes: u64, bad: u64| {
+        let _ = db.update_surface_scan_progress(disk.disk_id, bytes, bad);
+    };
+
+    let mode = if let Some(dev) = raw_device_path {
+        if let Ok(mut f) = File::open(Path::new(dev)) {
+            if aligned_start > 0 {
+                if f.seek(SeekFrom::Start(aligned_start)).is_err() {
+                    bytes_read = 0;
+                    last_checkpoint = 0;
+                }
+            }
+            let limit = max_bytes.unwrap_or(u64::MAX);
+            while bytes_read < limit {
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    save_ckpt(bytes_read, unreadable_blocks);
+                    outcome = SurfaceScanOutcome::Cancelled;
+                    break;
+                }
+                match pause_action() {
+                    ScanPauseAction::Continue => {}
+                    ScanPauseAction::YieldDisk => {
+                        save_ckpt(bytes_read, unreadable_blocks);
+                        outcome = SurfaceScanOutcome::YieldedBusy;
+                        break;
+                    }
+                    ScanPauseAction::PauseWait => {
+                        save_ckpt(bytes_read, unreadable_blocks);
+                        last_checkpoint = bytes_read;
+                        loop {
+                            on_progress(bytes_read, unreadable_blocks, true);
+                            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                                outcome = SurfaceScanOutcome::Cancelled;
+                                break;
+                            }
+                            match pause_action() {
+                                ScanPauseAction::Continue => break,
+                                ScanPauseAction::YieldDisk => {
+                                    outcome = SurfaceScanOutcome::YieldedBusy;
+                                    break;
+                                }
+                                ScanPauseAction::PauseWait => {
+                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                }
+                            }
+                        }
+                        if outcome != SurfaceScanOutcome::Completed {
+                            break;
+                        }
+                    }
+                }
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        bytes_read += n as u64;
+                        if bytes_read.saturating_sub(last_checkpoint) >= CHECKPOINT_STEP {
+                            save_ckpt(bytes_read, unreadable_blocks);
+                            last_checkpoint = bytes_read;
+                        }
+                        on_progress(bytes_read, unreadable_blocks, false);
+                    }
+                    Err(_) => {
+                        unreadable_blocks += 1;
+                        save_ckpt(bytes_read, unreadable_blocks);
+                        on_progress(bytes_read, unreadable_blocks, false);
+                        break;
+                    }
+                }
+            }
+            "raw-device"
+        } else {
+            outcome = scan_files_surface_resumable(
+                &disk.mount_path,
+                &mut buf,
+                aligned_start,
+                &mut bytes_read,
+                &mut last_checkpoint,
+                &mut unreadable_blocks,
+                cancel,
+                &pause_action,
+                &mut save_ckpt,
+                &mut on_progress,
+            );
+            "file-surface"
+        }
+    } else {
+        outcome = scan_files_surface_resumable(
+            &disk.mount_path,
+            &mut buf,
+            aligned_start,
+            &mut bytes_read,
+            &mut last_checkpoint,
+            &mut unreadable_blocks,
+            cancel,
+            &pause_action,
+            &mut save_ckpt,
+            &mut on_progress,
+        );
+        "file-surface"
+    };
+
+    if outcome == SurfaceScanOutcome::Completed {
+        let ts = unix_now();
+        db.record_surface_scan(disk.disk_id, unreadable_blocks, ts)?;
+    }
+
+    Ok((
+        SurfaceScanResult {
+            disk_name: disk.name.clone(),
+            bytes_read,
+            unreadable_blocks,
+            mode,
+        },
+        outcome,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_files_surface_resumable<B, S, F>(
+    root: &Path,
+    buf: &mut [u8],
+    resume_offset: u64,
+    bytes_read: &mut u64,
+    last_checkpoint: &mut u64,
+    unreadable_blocks: &mut u64,
+    cancel: Option<&AtomicBool>,
+    pause_action: &B,
+    save_ckpt: &mut S,
+    on_progress: &mut F,
+) -> SurfaceScanOutcome
+where
+    B: Fn() -> ScanPauseAction,
+    S: FnMut(u64, u64),
+    F: FnMut(u64, u64, bool),
+{
+    const CHECKPOINT_STEP: u64 = 256 * 1024 * 1024;
+    let mut skipped = 0u64;
+    *bytes_read = 0;
+
+    for entry in WalkDir::new(root).sort_by_file_name().into_iter().flatten() {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            save_ckpt(*bytes_read, *unreadable_blocks);
+            return SurfaceScanOutcome::Cancelled;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let file_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if skipped + file_len <= resume_offset {
+            skipped += file_len;
+            *bytes_read = skipped;
+            continue;
+        }
+        let seek_into = resume_offset.saturating_sub(skipped);
+        skipped += seek_into;
+        *bytes_read = skipped;
+
+        let Ok(mut f) = File::open(entry.path()) else {
+            *unreadable_blocks += 1;
+            on_progress(*bytes_read, *unreadable_blocks, false);
+            continue;
+        };
+        if seek_into > 0 {
+            let _ = f.seek(SeekFrom::Start(seek_into));
+        }
+        loop {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                save_ckpt(*bytes_read, *unreadable_blocks);
+                return SurfaceScanOutcome::Cancelled;
+            }
+            match pause_action() {
+                ScanPauseAction::Continue => {}
+                ScanPauseAction::YieldDisk => {
+                    save_ckpt(*bytes_read, *unreadable_blocks);
+                    return SurfaceScanOutcome::YieldedBusy;
+                }
+                ScanPauseAction::PauseWait => {
+                    save_ckpt(*bytes_read, *unreadable_blocks);
+                    *last_checkpoint = *bytes_read;
+                    loop {
+                        on_progress(*bytes_read, *unreadable_blocks, true);
+                        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                            return SurfaceScanOutcome::Cancelled;
+                        }
+                        match pause_action() {
+                            ScanPauseAction::Continue => break,
+                            ScanPauseAction::YieldDisk => return SurfaceScanOutcome::YieldedBusy,
+                            ScanPauseAction::PauseWait => {
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                            }
+                        }
+                    }
+                }
+            }
+            match f.read(buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    *bytes_read += n as u64;
+                    skipped = *bytes_read;
+                    if bytes_read.saturating_sub(*last_checkpoint) >= CHECKPOINT_STEP {
+                        save_ckpt(*bytes_read, *unreadable_blocks);
+                        *last_checkpoint = *bytes_read;
+                    }
+                    on_progress(*bytes_read, *unreadable_blocks, false);
+                }
+                Err(_) => {
+                    *unreadable_blocks += 1;
+                    save_ckpt(*bytes_read, *unreadable_blocks);
+                    on_progress(*bytes_read, *unreadable_blocks, false);
+                    break;
+                }
+            }
+        }
+    }
+    SurfaceScanOutcome::Completed
 }
 
 /// Like [`surface_scan_disk_with_progress`], pausing cleanly whenever `is_busy()` returns `true`

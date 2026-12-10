@@ -746,9 +746,12 @@ impl NifsPool {
                 // 100% byte-for-byte BLAKE3-verified exact duplicate!
                 if !dry_run {
                     if std::fs::remove_file(cand_path).is_ok() {
-                        let affected = self.db.delete_extents_for_file(cand_rec.file_id)?;
-                        for sid in affected {
-                            self.db.set_stripe_state(sid, StripeState::Dirty)?;
+                        let bs = self.config.block_size.max(1);
+                        let affected = self.db.delete_extents_for_file_with_ranges(cand_rec.file_id)?;
+                        for (sid, chunk_off, len) in affected {
+                            let start_blk = chunk_off / bs;
+                            let end_blk = (chunk_off.saturating_add(len)).div_ceil(bs);
+                            self.db.mark_stripe_range_dirty(sid, start_blk, end_blk)?;
                         }
                         self.db.delete_file_record(cand_rec.file_id)?;
                         *free_est.entry(cand_rec.disk_id).or_insert(0) += cand_len;

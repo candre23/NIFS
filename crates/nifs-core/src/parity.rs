@@ -97,14 +97,13 @@ fn is_live_file_change_err(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(2 | 3 | 5 | 32 | 33))
 }
 
-/// Retries a physical disk I/O operation up to 4 times (3s, 6s, 12s, 15s = 36s total backoff)
-/// on transient `ERROR_NOT_READY` / spin-up / brief SAS PHY reset errors before failing with
-/// full disk context.
+/// Retries a physical disk I/O operation up to 6 times (3s, 6s, 12s, 15s, 20s, 25s = 81s total)
+/// on transient `ERROR_NOT_READY` / spin-up / SAS PHY reset errors before failing with full disk context.
 fn retry_disk_io<T, F>(disk: &DiskRecord, op: &str, path: &Path, mut f: F) -> Result<T>
 where
     F: FnMut() -> std::io::Result<T>,
 {
-    const BACKOFF_SECS: [u64; 4] = [3, 6, 12, 15];
+    const BACKOFF_SECS: [u64; 6] = [3, 6, 12, 15, 20, 25];
     let mut attempt = 0usize;
     loop {
         match f() {
@@ -496,15 +495,19 @@ where
 
     let stripes_total = dirty_stripes.len();
     // Estimate total data bytes to read/encode across all dirty stripes for accurate % and ETA.
+    // Partial-stripe incremental syncs only count their dirty block ranges!
     let mut bytes_total = 0u64;
     for s in &dirty_stripes {
         if let Ok(chunks) = db.list_chunks_for_stripe(s.stripe_id) {
             let mut max_used = 0u64;
             let mut data_count = 0u64;
+            let mut parity_chunks = Vec::new();
             for ch in &chunks {
                 if ch.kind == ChunkKind::Data {
                     max_used = max_used.max(ch.used_bytes);
                     data_count += 1;
+                } else {
+                    parity_chunks.push(ch.clone());
                 }
             }
             let num_blocks = if max_used == 0 {
@@ -512,7 +515,18 @@ where
             } else {
                 (max_used + s.block_size - 1) / s.block_size
             };
-            bytes_total = bytes_total.saturating_add(num_blocks * s.block_size * data_count.max(1));
+            let blocks_to_do = match resolve_incremental_ranges(
+                db,
+                &disks,
+                s,
+                &parity_chunks,
+                num_blocks,
+                s.block_size,
+            ) {
+                Some(ranges) => ranges.iter().map(|(a, b)| b - a).sum(),
+                None => num_blocks,
+            };
+            bytes_total = bytes_total.saturating_add(blocks_to_do * s.block_size * data_count.max(1));
         }
     }
 
@@ -575,6 +589,44 @@ where
     }
 
     Ok(report)
+}
+
+/// Checks whether `stripe` qualifies for fast incremental block-range parity sync
+/// (recomputing only dirty 1 MiB blocks instead of the full stripe).
+///
+/// Safety guarantees (falls back to full-stripe sync if ANY condition fails):
+/// - Stripe must be `DIRTY` (never `SYNCING`, which forces full crash-recovery pass).
+/// - `stripe_dirty_ranges` must have recorded partial ranges covering < 70% of `num_blocks`.
+/// - Every parity chunk must already exist on disk with at least its previously synced length
+///   (new parity chunks from `expand_parity` or missing files force full-stripe sync).
+fn resolve_incremental_ranges(
+    db: &MetadataDb,
+    disks: &HashMap<i64, DiskRecord>,
+    stripe: &StripeRecord,
+    parity_chunks: &[ChunkRecord],
+    num_blocks: u64,
+    _block_size: u64,
+) -> Option<Vec<(u64, u64)>> {
+    if stripe.state != StripeState::Dirty || num_blocks == 0 {
+        return None;
+    }
+    let ranges = db.get_stripe_dirty_ranges(stripe.stripe_id, num_blocks).ok()??;
+    let dirty_blocks: u64 = ranges.iter().map(|(s, e)| e - s).sum();
+    if dirty_blocks.saturating_mul(10) >= num_blocks.saturating_mul(7) {
+        return None;
+    }
+    for pch in parity_chunks {
+        if pch.used_bytes == 0 {
+            return None;
+        }
+        let disk = disks.get(&pch.disk_id)?;
+        let final_path = parity_abs_path(disk, pch).ok()?;
+        let on_disk_len = fs::metadata(&final_path).ok()?.len();
+        if on_disk_len < pch.used_bytes {
+            return None;
+        }
+    }
+    Some(ranges)
 }
 
 fn sync_single_stripe<F>(
@@ -659,13 +711,175 @@ where
         chunk_extents.insert(ch.chunk_id, exts);
     }
 
-    // Mark stripe SYNCING before touching parity files (crash-recovery WAL state)
+    // Mark stripe SYNCING before touching parity files (crash-recovery WAL state).
+    // Check whether this stripe qualifies for the fast incremental block-range path
+    // (only recomputing the dirty 1 MiB blocks instead of the entire 640 GiB stripe).
+    let inc_ranges = resolve_incremental_ranges(
+        db,
+        disks,
+        stripe,
+        &parity_chunks,
+        num_blocks,
+        block_size,
+    );
     db.set_stripe_state(stripe.stripe_id, StripeState::Syncing)?;
 
-    // Open atomic staging files `<stripe_xxx_pN.poolpar>.tmp`, pre-allocating their full size
-    // once and wrapping in a resilient 8 MiB ParityStageWriter (avoids 65k NTFS MFT flushes
-    // per stripe AND automatically reopens/seeks/retries on transient `os error 21` PHY resets).
     let parity_bytes = num_blocks * block_size;
+    let data_count_u64 = data_chunks.len().max(1) as u64;
+
+    if let Some(ranges) = inc_ranges {
+        let total_dirty_blocks: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+        let mut parity_files: Vec<(ChunkRecord, &DiskRecord, PathBuf, File)> =
+            Vec::with_capacity(p);
+        for pch in &parity_chunks {
+            let disk = disks
+                .get(&pch.disk_id)
+                .ok_or_else(|| NifsError::Disk(format!("missing parity disk {}", pch.disk_id)))?;
+            let final_path = parity_abs_path(disk, pch)?;
+            let f = retry_disk_io(disk, "open parity file for incremental update", &final_path, || {
+                let file = OpenOptions::new().read(true).write(true).open(&final_path)?;
+                let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                if cur_len != parity_bytes {
+                    file.set_len(parity_bytes)?;
+                }
+                Ok(file)
+            })?;
+            parity_files.push((pch.clone(), disk, final_path, f));
+        }
+
+        let slot_caches: Vec<std::sync::Mutex<Option<(i64, File)>>> =
+            (0..k).map(|_| std::sync::Mutex::new(None)).collect();
+        let read_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().ok();
+        let zero_block = vec![0u8; block_size as usize];
+        let mut parity_bufs: Vec<Vec<u8>> = (0..p).map(|_| vec![0u8; block_size as usize]).collect();
+        let mut pending_hashes: Vec<(i64, u64, [u8; 32])> = Vec::new();
+        let mut blocks_done: u64 = 0;
+        let mut any_parity_written = false;
+
+        for (start_b, end_b) in ranges {
+            for block_idx in start_b..end_b {
+                while pause_until.map_or(false, is_pause_active) {
+                    if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+                    if !any_parity_written {
+                        let _ = db.set_stripe_state(stripe.stripe_id, StripeState::Dirty);
+                    }
+                    // If parity was partially modified in-place, keep StripeState::Syncing so
+                    // the next sync runs a full-stripe consistency pass on this single stripe.
+                    return Ok(None);
+                }
+
+                let do_reads = || -> Result<Vec<Option<(Vec<u8>, (i64, [u8; 32]))>>> {
+                    (0..k)
+                        .into_par_iter()
+                        .map(|slot| {
+                            if let Some(ch) = data_chunks.get(&slot) {
+                                let disk = disks.get(&ch.disk_id).ok_or_else(|| {
+                                    NifsError::Disk(format!("missing data disk {}", ch.disk_id))
+                                })?;
+                                let exts = chunk_extents
+                                    .get(&ch.chunk_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let mut cache_guard = slot_caches[slot].lock().unwrap();
+                                let buf = read_data_chunk_block_cached(
+                                    disk,
+                                    exts,
+                                    &files_by_id,
+                                    block_idx,
+                                    block_size,
+                                    &mut cache_guard,
+                                )?;
+                                let hash = *blake3::hash(&buf).as_bytes();
+                                Ok(Some((buf, (ch.chunk_id, hash))))
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .collect()
+                };
+                let read_results = match read_pool {
+                    Some(ref rp) => rp.install(do_reads),
+                    None => do_reads(),
+                };
+                let read_vec = match read_results {
+                    Ok(v) => v,
+                    Err(e @ NifsError::FileChangedDuringSync(_)) => {
+                        if !any_parity_written {
+                            let _ = db.set_stripe_state(stripe.stripe_id, StripeState::Dirty);
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let mut data_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(k);
+                for slot_res in read_vec {
+                    if let Some((buf, (cid, hash))) = slot_res {
+                        pending_hashes.push((cid, block_idx, hash));
+                        data_bufs.push(Some(buf));
+                    } else {
+                        data_bufs.push(None);
+                    }
+                }
+
+                if let Some(ref rs) = rs {
+                    {
+                        let data_refs: Vec<&[u8]> = data_bufs
+                            .iter()
+                            .map(|opt| opt.as_deref().unwrap_or(zero_block.as_slice()))
+                            .collect();
+                        let mut parity_refs: Vec<&mut [u8]> =
+                            parity_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+                        rs.encode_sep(&data_refs, &mut parity_refs)
+                            .map_err(|e| NifsError::ReedSolomon(e.to_string()))?;
+                    }
+
+                    let parity_hashes: Vec<[u8; 32]> = parity_bufs
+                        .par_iter()
+                        .map(|b| *blake3::hash(b).as_bytes())
+                        .collect();
+
+                    let byte_off = block_idx * block_size;
+                    for (i, (_, pdisk, ppath, pfile)) in parity_files.iter_mut().enumerate() {
+                        retry_disk_io(pdisk, "write incremental parity block", ppath, || {
+                            pfile.seek(SeekFrom::Start(byte_off))?;
+                            pfile.write_all(&parity_bufs[i])
+                        })?;
+                        pending_hashes.push((parity_chunks[i].chunk_id, block_idx, parity_hashes[i]));
+                    }
+                    any_parity_written = true;
+                }
+
+                blocks_done += 1;
+                if blocks_done % 4 == 0 || blocks_done == total_dirty_blocks {
+                    on_bytes(blocks_done * block_size * data_count_u64);
+                }
+            }
+        }
+
+        drop(slot_caches);
+        db.upsert_block_hashes_batched(&pending_hashes)?;
+        for (pch, pdisk, ppath, pfile) in parity_files {
+            retry_disk_io(pdisk, "sync incremental parity file", &ppath, || pfile.sync_data())?;
+            db.update_chunk_used_bytes(pch.chunk_id, parity_bytes)?;
+        }
+
+        let clean_ids: Vec<i64> = files_by_id.keys().copied().collect();
+        db.mark_files_clean_batched(&clean_ids)?;
+        db.mark_stripe_synced(stripe.stripe_id, unix_now())?;
+
+        let protected_bytes: u64 = data_chunks.values().map(|c| c.used_bytes).sum();
+        let processed_bytes = total_dirty_blocks * block_size * data_count_u64;
+        return Ok(Some((total_dirty_blocks, protected_bytes, processed_bytes)));
+    }
+
+    // Full-stripe atomic staging path (`<stripe_xxx_pN.poolpar>.tmp`, pre-allocated once
+    // with resilient 8 MiB ParityStageWriter and atomic swap into place).
     let mut staging_files: Vec<(ChunkRecord, &DiskRecord, PathBuf, PathBuf, ParityStageWriter)> =
         Vec::with_capacity(p);
     for pch in &parity_chunks {
@@ -689,10 +903,10 @@ where
     }
 
     // Per-slot open file handle cache (avoids ~1.3M File::open syscalls per 64 GiB stripe)
-    // and bounded 8-thread read pool so we don't slam 20+ SAS bays simultaneously.
+    // and bounded 4-thread read pool so we keep SAS2 expanders & older SATA drives stable.
     let slot_caches: Vec<std::sync::Mutex<Option<(i64, File)>>> =
         (0..k).map(|_| std::sync::Mutex::new(None)).collect();
-    let read_pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().ok();
+    let read_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().ok();
 
     // Stream block-by-block through bounded parallel disk reads + SIMD BLAKE3 + Reed-Solomon,
     // batching SQLite hash inserts in a single transaction per stripe for maximum speed.
@@ -852,6 +1066,7 @@ pub struct ScrubProgress {
     pub blocks_healed: u64,
     pub paused_for_busy: bool,
     pub skipped_busy_stripes: usize,
+    pub active_disk_ids: Vec<i64>,
 }
 
 /// Rolling scrub: verifies up to `max_stripes` CLEAN stripes ordered by oldest-scrubbed first.
@@ -913,6 +1128,7 @@ where
                 blocks_healed: report.blocks_healed,
                 paused_for_busy: true,
                 skipped_busy_stripes: skipped_busy,
+                active_disk_ids: Vec::new(),
             });
             if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
                 return Ok(report);
@@ -929,7 +1145,44 @@ where
             continue;
         }
 
-        scrub_single_stripe(db, &disks, &stripe, auto_heal, &mut report)?;
+        // Clear any prior "paused for busy" UI state immediately before scrubbing this stripe
+        on_progress(ScrubProgress {
+            stripes_done: report.stripes_scrubbed,
+            stripes_total: limit,
+            blocks_verified: report.blocks_verified,
+            corrupt_found: report.corrupt_blocks_found,
+            blocks_healed: report.blocks_healed,
+            paused_for_busy: false,
+            skipped_busy_stripes: skipped_busy,
+            active_disk_ids: stripe_disk_ids.clone(),
+        });
+
+        let completed = scrub_single_stripe(
+            db,
+            &disks,
+            &stripe,
+            &stripe_disk_ids,
+            auto_heal,
+            cancel,
+            &is_disk_busy,
+            &mut report,
+            |rep, paused| {
+                on_progress(ScrubProgress {
+                    stripes_done: rep.stripes_scrubbed,
+                    stripes_total: limit,
+                    blocks_verified: rep.blocks_verified,
+                    corrupt_found: rep.corrupt_blocks_found,
+                    blocks_healed: rep.blocks_healed,
+                    paused_for_busy: paused,
+                    skipped_busy_stripes: skipped_busy,
+                    active_disk_ids: if paused { Vec::new() } else { stripe_disk_ids.clone() },
+                });
+            },
+        )?;
+        if !completed {
+            // Cancelled mid-stripe — do not mark stripe scrubbed
+            break;
+        }
         db.mark_stripe_scrubbed(stripe.stripe_id, unix_now())?;
         report.stripes_scrubbed += 1;
 
@@ -941,6 +1194,7 @@ where
             blocks_healed: report.blocks_healed,
             paused_for_busy: false,
             skipped_busy_stripes: skipped_busy,
+            active_disk_ids: Vec::new(),
         });
     }
 
@@ -1159,13 +1413,21 @@ pub fn reconstruct_chunk_to_disk(
     Ok(())
 }
 
-fn scrub_single_stripe(
+fn scrub_single_stripe<B, F>(
     db: &MetadataDb,
     disks: &HashMap<i64, DiskRecord>,
     stripe: &StripeRecord,
+    stripe_disk_ids: &[i64],
     auto_heal: bool,
+    cancel: Option<&AtomicBool>,
+    is_disk_busy: &B,
     report: &mut ScrubReport,
-) -> Result<()> {
+    mut on_block_progress: F,
+) -> Result<bool>
+where
+    B: Fn(i64) -> bool,
+    F: FnMut(&ScrubReport, bool),
+{
     let chunks = db.list_chunks_for_stripe(stripe.stripe_id)?;
     let k = stripe.data_shards;
     let p = stripe.parity_shards;
@@ -1193,7 +1455,14 @@ fn scrub_single_stripe(
 
     let mut chunk_extents: HashMap<i64, Vec<ExtentRecord>> = HashMap::new();
     let mut files_by_id: HashMap<i64, FileRecord> = HashMap::new();
+    let mut chunk_hashes: HashMap<i64, HashMap<u64, [u8; 32]>> = HashMap::new();
     for ch in by_slot.values() {
+        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
+        // Bulk-load all expected BLAKE3 hashes for this chunk in 1 SQLite query (eliminates ~720k
+        // per-block SQLite queries per stripe and avoids blocking Web UI config saves!).
+        chunk_hashes.insert(ch.chunk_id, db.list_block_hashes_for_chunk(ch.chunk_id)?);
         if ch.kind == ChunkKind::Data {
             let exts = db.list_extents_for_chunk(ch.chunk_id)?;
             for ext in &exts {
@@ -1208,8 +1477,25 @@ fn scrub_single_stripe(
     }
 
     let zero_block = vec![0u8; block_size as usize];
+    let mut data_caches: Vec<Option<(i64, File)>> = (0..(k + p)).map(|_| None).collect();
+    let mut parity_caches: HashMap<usize, File> = HashMap::new();
 
     for block_idx in 0..num_blocks {
+        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
+        // Pause mid-stripe whenever any disk in this stripe becomes busy (e.g., large copy or
+        // Plex stream), resuming cleanly once all disks in the stripe are idle again.
+        if block_idx % 64 == 0 && stripe_disk_ids.iter().any(|&did| is_disk_busy(did)) {
+            on_block_progress(report, true);
+            while stripe_disk_ids.iter().any(|&did| is_disk_busy(did)) {
+                if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            on_block_progress(report, false);
+        }
         let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k + p);
         let mut bad_slots: Vec<usize> = Vec::new();
 
@@ -1226,15 +1512,40 @@ fn scrub_single_stripe(
             let read_res = match ch.kind {
                 ChunkKind::Data => {
                     let exts = chunk_extents.get(&ch.chunk_id).map(Vec::as_slice).unwrap_or(&[]);
-                    read_data_chunk_block(disk, exts, &files_by_id, block_idx, block_size)
+                    read_data_chunk_block_cached(
+                        disk,
+                        exts,
+                        &files_by_id,
+                        block_idx,
+                        block_size,
+                        &mut data_caches[slot],
+                    )
                 }
                 ChunkKind::Parity => {
                     let path = parity_abs_path(disk, ch)?;
-                    read_parity_chunk_block(&path, block_idx, block_size)
+                    let mut buf = vec![0u8; block_size as usize];
+                    let res = (|| -> std::io::Result<()> {
+                        if !parity_caches.contains_key(&slot) {
+                            parity_caches.insert(slot, File::open(&path)?);
+                        }
+                        let f = parity_caches.get_mut(&slot).unwrap();
+                        f.seek(SeekFrom::Start(block_idx * block_size))?;
+                        f.read_exact(&mut buf)
+                    })();
+                    match res {
+                        Ok(()) => Ok(buf),
+                        Err(_) => {
+                            parity_caches.remove(&slot);
+                            read_parity_chunk_block(&path, block_idx, block_size)
+                        }
+                    }
                 }
             };
 
-            let expected_hash = db.get_block_hash(ch.chunk_id, block_idx)?;
+            let expected_hash = chunk_hashes
+                .get(&ch.chunk_id)
+                .and_then(|m| m.get(&block_idx))
+                .copied();
             report.blocks_verified += 1;
 
             match read_res {
@@ -1254,6 +1565,10 @@ fn scrub_single_stripe(
                     shards.push(None);
                 }
             }
+        }
+
+        if (block_idx + 1) % 16 == 0 || block_idx + 1 == num_blocks {
+            on_block_progress(report, false);
         }
 
         if bad_slots.is_empty() {
@@ -1281,13 +1596,21 @@ fn scrub_single_stripe(
             let repaired = shards[slot].as_ref().unwrap();
 
             // Double-check reconstructed block against stored BLAKE3 hash before writing!
-            if let Some(expected) = db.get_block_hash(ch.chunk_id, block_idx)? {
+            if let Some(expected) = chunk_hashes
+                .get(&ch.chunk_id)
+                .and_then(|m| m.get(&block_idx))
+                .copied()
+            {
                 let actual = *blake3::hash(repaired).as_bytes();
                 if actual != expected {
                     report.unrecoverable_blocks += 1;
                     continue;
                 }
             }
+
+            // Close any cached read handle on this slot before writing the repaired block
+            data_caches[slot] = None;
+            parity_caches.remove(&slot);
 
             match ch.kind {
                 ChunkKind::Data => {
@@ -1310,7 +1633,7 @@ fn scrub_single_stripe(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Where reconstructed files should be written during recovery.

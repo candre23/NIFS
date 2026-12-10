@@ -30,11 +30,12 @@ pub use pool::{
 };
 pub use rebalance::{DrainReport, RebalanceProgress, RebalanceReport};
 pub use scanner::{
-    evaluate_smart_with_history, inspect_disk, run_scanner_cycle,
+    evaluate_smart_with_history, inspect_disk, run_scanner_cycle, surface_scan_disk_resumable,
     surface_scan_disk_with_idle_pause, surface_scan_disk_with_progress, DiskInspectionReport,
-    ScanAction, ScannerPolicy, SurfaceScanResult,
+    ScanAction, ScanPauseAction, ScannerPolicy, SurfaceScanOutcome, SurfaceScanResult,
 };
 pub use scheduler::{AutoSyncEvaluator, IdleScheduler, LocalClock, ScheduledAction, SchedulerConfig};
 pub use smart::{
-    poll_smartctl, poll_smartctl_if_awake, SmartAttribute, SmartHealth, SmartReport,
+    is_disk_in_standby, poll_smartctl, poll_smartctl_if_awake, put_disk_to_standby, SmartAttribute,
+    SmartHealth, SmartReport,
 };

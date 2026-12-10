@@ -92,18 +92,6 @@
 </div>
 
 <main>
-  <!-- LIVE CANCELLABLE SCANNER PROGRESS BANNER -->
-  <div id="scan-card" class="card section hidden" style="border-color: var(--accent);">
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
-      <div>
-        <strong id="scan-title">Scanning...</strong>
-        <span id="scan-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
-      </div>
-      <button id="scan-cancel-btn" class="danger sm" onclick="cancelScan()">Cancel Scan</button>
-    </div>
-    <div class="bar-wrap"><div id="scan-bar-fill" class="seg-data" style="width:0%; transition:width 0.3s;"></div></div>
-  </div>
-
   <!-- LIVE CANCELLABLE PARITY SYNC PROGRESS BANNER -->
   <div id="sync-card" class="card section hidden" style="border-color: var(--parity);">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
@@ -133,21 +121,6 @@
       </div>
     </div>
     <div class="bar-wrap"><div id="recover-bar-fill" style="background:var(--ok); height:100%; width:0%; transition:width 0.3s;"></div></div>
-  </div>
-
-  <!-- LIVE CANCELLABLE SCRUB PROGRESS BANNER -->
-  <div id="scrub-card" class="card section hidden" style="border-color: var(--data);">
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
-      <div>
-        <strong id="scrub-title">Scrubbing...</strong>
-        <span id="scrub-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
-      </div>
-      <div class="row">
-        <button id="scrub-cancel-btn" class="danger sm" onclick="cancelScrub()">Cancel Scrub</button>
-        <button id="scrub-dismiss-btn" class="sm hidden" onclick="dismissBanner('scrub')">Dismiss</button>
-      </div>
-    </div>
-    <div class="bar-wrap"><div id="scrub-bar-fill" style="background:var(--data); height:100%; width:0%; transition:width 0.3s;"></div></div>
   </div>
 
   <!-- LIVE CANCELLABLE DEDUPLICATION PROGRESS BANNER -->
@@ -317,6 +290,33 @@
 
   <!-- TAB 2: MAINTENANCE -->
   <div id="tab-ops" class="tab-view hidden">
+    <!-- LIVE CANCELLABLE SCANNER PROGRESS BANNER (Maintenance-only background job) -->
+    <div id="scan-card" class="card section hidden" style="border-color: var(--accent);">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+        <div>
+          <strong id="scan-title">Scanning...</strong>
+          <span id="scan-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+        </div>
+        <button id="scan-cancel-btn" class="danger sm" onclick="cancelScan()">Cancel Scan</button>
+      </div>
+      <div class="bar-wrap"><div id="scan-bar-fill" class="seg-data" style="width:0%; transition:width 0.3s;"></div></div>
+    </div>
+
+    <!-- LIVE CANCELLABLE SCRUB PROGRESS BANNER (Maintenance-only background job) -->
+    <div id="scrub-card" class="card section hidden" style="border-color: var(--data);">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+        <div>
+          <strong id="scrub-title">Scrubbing...</strong>
+          <span id="scrub-meta" class="mono" style="color:var(--muted); margin-left:10px;"></span>
+        </div>
+        <div class="row">
+          <button id="scrub-cancel-btn" class="danger sm" onclick="cancelScrub()">Cancel Scrub</button>
+          <button id="scrub-dismiss-btn" class="sm hidden" onclick="dismissBanner('scrub')">Dismiss</button>
+        </div>
+      </div>
+      <div class="bar-wrap"><div id="scrub-bar-fill" style="background:var(--data); height:100%; width:0%; transition:width 0.3s;"></div></div>
+    </div>
+
     <!-- FULL DISK HEALTH & 30-DAY SCRUB COVERAGE CHART -->
     <div class="card section">
       <div class="card-hdr">
@@ -346,11 +346,20 @@
         <h3>Background Maintenance Schedule &amp; Idle Policy <span class="tip" title="Background scans, scrubs, and SMART/temperature polls pause automatically during active parity syncs (preventing SAS/SATA NCQ resets under heavy write load) and never wake sleeping HDDs.">ⓘ</span></h3>
       </div>
       <div class="row">
-        <div class="field"><label title="Target interval in days between full raw-surface read scans of each spinning HDD.">Surface Scan Freq (days)</label><input id="mc-scan-days" type="number" min="1" max="365" value="30" style="width:110px;" /></div>
-        <div class="field"><label title="Maximum number of disks allowed to run raw surface scans simultaneously to limit HBA and power-supply load.">Max Simultaneous Scans</label><input id="mc-max-scans" type="number" min="1" max="32" value="2" style="width:110px;" /></div>
-        <div class="field"><label title="How often (in hours) to poll S.M.A.R.T. health on awake drives when no parity sync is running.">SMART Check Freq (hrs)</label><input id="mc-smart-hrs" type="number" min="1" max="168" value="4" style="width:110px;" /></div>
-        <div class="field"><label title="Percentage of clean stripes verified per daily rolling BLAKE3 scrub (3.5% covers 100% of the pool roughly every 30 days).">Daily Scrub Quota (%)</label><input id="mc-scrub-pct" type="number" step="0.5" min="0.1" max="100" value="3.5" style="width:110px;" /></div>
-        <div class="field"><label title="Minutes a disk must have zero read/write activity before a background scan or scrub starts or resumes on it (0 = no idle wait).">Disk Idle Wait (min)</label><input id="mc-idle-min" type="number" min="0" max="240" value="5" style="width:110px;" /></div>
+        <div class="field"><label title="Target interval in days between full raw-surface read scans of each spinning HDD.">Surface Scan Freq (days)</label><input id="mc-scan-days" type="number" min="1" max="365" value="30" style="width:110px;" oninput="maintDirty = true" onchange="maintDirty = true" /></div>
+        <div class="field"><label title="Maximum number of disks allowed to run raw surface scans simultaneously to limit HBA and power-supply load.">Max Simultaneous Scans</label><input id="mc-max-scans" type="number" min="1" max="32" value="2" style="width:110px;" oninput="maintDirty = true" onchange="maintDirty = true" /></div>
+        <div class="field"><label title="How often (in hours) to poll S.M.A.R.T. health on awake drives when no parity sync is running.">SMART Check Freq (hrs)</label><input id="mc-smart-hrs" type="number" min="1" max="168" value="4" style="width:110px;" oninput="maintDirty = true" onchange="maintDirty = true" /></div>
+        <div class="field"><label title="Percentage of clean stripes verified per daily rolling BLAKE3 scrub (3.5% covers 100% of the pool roughly every 30 days).">Daily Scrub Quota (%)</label><input id="mc-scrub-pct" type="number" step="0.5" min="0.1" max="100" value="3.5" style="width:110px;" oninput="maintDirty = true" onchange="maintDirty = true" /></div>
+        <div class="field"><label title="Minutes a disk must have zero read/write activity before a background scan or scrub starts or resumes on it (0 = no idle wait).">Disk Idle Wait (min)</label><input id="mc-idle-min" type="number" min="0" max="240" value="5" style="width:110px;" oninput="maintDirty = true" onchange="maintDirty = true" /></div>
+        <div class="field"><label title="Put idle HDDs into standby via smartctl after this much inactivity, and wake them one-by-one in a controlled stagger before syncs/scrubs. Skips SSDs and pauses during heavy I/O. On Windows SAS expander arrays, disable Windows' own spin-down timer (powercfg /change disk-timeout-ac 0) when using this.">HDD Idle Spin-Down <span class="tip">ⓘ</span></label>
+          <select id="mc-spindown-min" style="width:150px;" onchange="maintDirty = true">
+            <option value="0">Off (OS Managed)</option>
+            <option value="30">30 minutes</option>
+            <option value="60">1 hour</option>
+            <option value="120">2 hours</option>
+            <option value="240">4 hours</option>
+          </select>
+        </div>
         <button class="primary" onclick="saveMaintenanceSchedule()">Save Schedule</button>
       </div>
     </div>
@@ -1068,20 +1077,23 @@ function setBusy(label) {
 
 async function postAction(url, payload, busyLabel) {
   setBusy(busyLabel || 'Working...');
+  let data = null;
   try {
     const r = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    const data = await r.json();
+    data = await r.json();
     showToast(data.message || (data.ok ? 'Done' : 'Error'), data.ok);
-    await refresh();
   } catch (e) {
     showToast('Request failed: ' + e, false);
   } finally {
     setBusy(null);
   }
+  // Refresh state asynchronously without keeping buttons locked or the busy banner up
+  refresh();
+  return data;
 }
 
 async function initPool() {
@@ -1295,14 +1307,19 @@ async function runDedupe(dryRun) {
   }, dryRun ? 'Starting duplicate verification (dry run)...' : 'Starting BLAKE3-verified deduplication...');
 }
 
+let maintDirty = false;
 async function saveMaintenanceSchedule() {
-  await postAction('/api/maintenance/config', {
+  const res = await postAction('/api/maintenance/config', {
     surface_scan_interval_days: parseInt(document.getElementById('mc-scan-days').value, 10) || 30,
     max_concurrent_surface_scans: parseInt(document.getElementById('mc-max-scans').value, 10) || 2,
     smart_check_interval_hours: parseInt(document.getElementById('mc-smart-hrs').value, 10) || 4,
     daily_scrub_pct: parseFloat(document.getElementById('mc-scrub-pct').value) || 3.5,
-    disk_idle_minutes: parseInt(document.getElementById('mc-idle-min').value, 10) || 0
+    disk_idle_minutes: parseInt(document.getElementById('mc-idle-min').value, 10) || 0,
+    idle_spindown_minutes: parseInt(document.getElementById('mc-spindown-min').value, 10) || 0
   }, 'Saving background maintenance schedule...');
+  if (res && res.ok) {
+    maintDirty = false;
+  }
 }
 
 function fmtPowerOnYearsDays(hours) {
@@ -1494,7 +1511,18 @@ function stateBadge(s) {
   return `<span class="badge b-muted">${s}</span>`;
 }
 
+let refreshInFlight = false;
 async function refresh() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    await refreshInner();
+  } finally {
+    refreshInFlight = false;
+  }
+}
+
+async function refreshInner() {
   const r = await fetch('/api/state');
   const st = await r.json();
   lastState = st;
@@ -1773,7 +1801,7 @@ async function refresh() {
 
   const anyRunning = Boolean((sc && sc.running) || (sy && sy.running) || (rv && rv.running) || (sb && sb.running) || (dd && dd.running) || (rb && rb.running));
   if (anyRunning && !window._fastPoll) {
-    window._fastPoll = setInterval(refresh, 1000);
+    window._fastPoll = setInterval(refresh, 2000);
   } else if (!anyRunning && window._fastPoll) {
     clearInterval(window._fastPoll);
     window._fastPoll = null;
@@ -1852,8 +1880,9 @@ async function refresh() {
     maintTbody.innerHTML = st.disks.length
       ? st.disks.map(d => {
           const scrubPct = (d.scrub_pct_30d !== undefined ? d.scrub_pct_30d : 0);
-          const isScrubbingNow = sb && sb.running;
-          const scrubBadge = isScrubbingNow
+          const isScrubbingThisDisk = sb && sb.running && !sb.paused_for_busy
+            && Array.isArray(sb.active_disk_ids) && sb.active_disk_ids.includes(d.disk_id);
+          const scrubBadge = isScrubbingThisDisk
             ? '<span class="badge b-warn">Scrubbing...</span>'
             : d.total_stripes_on_disk === 0
               ? '<span class="badge b-muted">No Stripes</span>'
@@ -1862,25 +1891,40 @@ async function refresh() {
                 : scrubPct === 0
                   ? '<span class="badge b-muted">Not Scrubbed</span>'
                   : '<span class="badge b-muted">Partial</span>';
+          const isScanningActive = sc && sc.running && !sc.paused
+            && Array.isArray(sc.active_disk_names) && sc.active_disk_names.includes(d.name);
+          const isScanningListed = sc && sc.running
+            && Array.isArray(sc.active_disk_names) && sc.active_disk_names.includes(d.name);
+          const scanProgressBytes = d.surface_scan_progress_bytes || 0;
+          const scanInProgress = isScanningListed || scanProgressBytes > 0;
           const daysSinceScan = d.last_surface_scan_at
             ? Math.floor((nowSec - d.last_surface_scan_at) / 86400)
             : null;
           const scanOverdue = daysSinceScan === null || daysSinceScan > scanIntervalDays;
-          const scanDaysHtml = daysSinceScan === null
-            ? `<span class="badge b-warn">Never</span>`
-            : `${daysSinceScan === 0 ? 'Today (0d)' : `${daysSinceScan}d`}${scanOverdue ? ' <span class="badge b-warn" title="Overdue — disk may have been busy">Overdue</span>' : ''}`;
+          let scanDaysHtml;
+          if (scanInProgress) {
+            const progPct = (scanProgressBytes > 0 && d.capacity_bytes > 0)
+              ? ` (${Math.min(99.9, (scanProgressBytes / d.capacity_bytes) * 100).toFixed(0)}%)`
+              : '';
+            scanDaysHtml = `<span class="badge b-warn" title="Surface scan started and will resume automatically until complete">In Progress${progPct}</span>`;
+          } else if (daysSinceScan === null) {
+            scanDaysHtml = `<span class="badge b-warn">Never</span>`;
+          } else {
+            scanDaysHtml = `${daysSinceScan === 0 ? 'Today (0d)' : `${daysSinceScan}d`}${scanOverdue ? ' <span class="badge b-warn" title="Overdue — disk may have been busy">Overdue</span>' : ''}`;
+          }
           const tempHtml = d.temperature_c !== null && d.temperature_c !== undefined
             ? `<span class="mono" style="color:${d.temperature_c >= 55 ? 'var(--crit)' : d.temperature_c >= 45 ? 'var(--warn)' : 'var(--ok)'}; font-weight:600;">${d.temperature_c}&deg;C</span>`
             : '<span class="mono" style="color:var(--muted)">—</span>';
-          const isScanning = sc && sc.running && sc.current_disk === d.name;
           const isBusy = !d.missing && idleMinSecs > 0 && d.idle_secs < idleMinSecs;
           const ioBadge = d.missing
             ? '<span class="badge b-crit">Disconnected</span>'
-            : isScanning
-              ? '<span class="badge b-warn">Scanning</span>'
-              : isBusy
-                ? '<span class="badge b-warn">Busy (Deferred)</span>'
-                : '<span class="badge b-ok">Idle</span>';
+            : isScanningActive
+              ? '<span class="badge b-warn">Surface Scan</span>'
+              : isScrubbingThisDisk
+                ? '<span class="badge b-warn">Scrubbing</span>'
+                : isBusy
+                  ? '<span class="badge b-warn">Busy (Deferred)</span>'
+                  : '<span class="badge b-ok">Idle</span>';
           return `<tr>
             <td><strong>${d.name}</strong><div class="mono" style="color:var(--muted); font-size:11px;">${d.device_path || d.mount_path}</div></td>
             <td>
@@ -1929,11 +1973,14 @@ async function refresh() {
     const el = document.getElementById(id);
     if (el && document.activeElement !== el && val !== undefined) el.value = val;
   };
-  setIfIdle('mc-scan-days', p.surface_scan_interval_days);
-  setIfIdle('mc-max-scans', p.max_concurrent_surface_scans);
-  setIfIdle('mc-smart-hrs', p.smart_check_interval_hours);
-  setIfIdle('mc-scrub-pct', p.daily_scrub_pct);
-  setIfIdle('mc-idle-min', p.disk_idle_minutes);
+  if (!maintDirty) {
+    setIfIdle('mc-scan-days', p.surface_scan_interval_days);
+    setIfIdle('mc-max-scans', p.max_concurrent_surface_scans);
+    setIfIdle('mc-smart-hrs', p.smart_check_interval_hours);
+    setIfIdle('mc-scrub-pct', p.daily_scrub_pct);
+    setIfIdle('mc-idle-min', p.disk_idle_minutes);
+    setIfIdle('mc-spindown-min', p.idle_spindown_minutes || 0);
+  }
 
   // Populate Database Backup Copies card (without clobbering unsaved user edits)
   if (p.db_backups) {

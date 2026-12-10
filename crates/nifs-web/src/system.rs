@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nifs_core::{
-    evaluate_smart_with_history, surface_scan_disk_with_idle_pause, DiskHealthRecord,
+    evaluate_smart_with_history, DiskHealthRecord,
     DiskRecord, DiskState, ScanAction, ScannerPolicy, NifsPool,
 };
 use nifs_vfs::{
@@ -194,6 +194,29 @@ impl MountManager {
             }
         }
         min_idle
+    }
+
+    /// Records internal NIFS activity (sync, scrub, scan, wake) on `disk_id` so idle spin-down
+    /// waits the full configured timeout after maintenance finishes (never touches write_gen).
+    pub fn record_disk_activity(&self, disk_id: i64) {
+        if let Ok(guard) = self.mounts.lock() {
+            for entry in guard.values() {
+                entry.vfs.journal().record_read(disk_id);
+            }
+        }
+    }
+
+    /// Convenience helper to mark all active pool disks as recently touched after a pool-wide op.
+    pub fn record_pool_disks_activity(&self, db_path: &Path) {
+        if let Ok(pool) = NifsPool::open(db_path) {
+            if let Ok(disks) = pool.db().list_disks() {
+                for d in disks {
+                    if d.state != DiskState::Offline && d.state != DiskState::Retired {
+                        self.record_disk_activity(d.disk_id);
+                    }
+                }
+            }
+        }
     }
 
     /// Returns `(total_write_generation, latest_write_instant)` across all active VFS mounts.
@@ -623,28 +646,149 @@ fn is_heavy_io_active() -> bool {
     ACTIVE_HEAVY_IO_JOBS.load(Ordering::SeqCst) > 0
 }
 
+/// Tracks active pool-wide exclusive operations (parity sync, BLAKE3 scrub, disk recovery)
+/// along with a human-readable reason so background surface scans **pause in place** (saving
+/// their exact byte checkpoint and logging the actual trigger) and resume automatically once
+/// the pool-wide operation completes.
+fn pool_pause_stack() -> &'static Mutex<Vec<String>> {
+    static STACK: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    STACK.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn active_pool_pause_reason() -> Option<String> {
+    pool_pause_stack()
+        .lock()
+        .ok()
+        .and_then(|s| s.last().cloned())
+}
+
+struct PoolExclusiveGuard {
+    reason: String,
+}
+
+impl PoolExclusiveGuard {
+    fn enter(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        if let Ok(mut s) = pool_pause_stack().lock() {
+            s.push(reason.clone());
+        }
+        Self { reason }
+    }
+}
+
+impl Drop for PoolExclusiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = pool_pause_stack().lock() {
+            if let Some(pos) = s.iter().rposition(|r| r == &self.reason) {
+                s.remove(pos);
+            }
+        }
+    }
+}
+
 /// Starts a single lightweight background thread (idempotent) that refreshes live disk
 /// temperatures every 5 minutes when the array is NOT running a parity sync/scrub/recovery:
 /// - Windows: single bulk CIM query of `MSFT_StorageReliabilityCounter` (driver-cached temps)
 /// - Linux: instant `/sys/class/hwmon/hwmon*/temp1_input` (`drivetemp` kernel module)
 pub fn ensure_temp_poller_started() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let map = Arc::clone(live_temp_map());
-        thread::spawn(move || loop {
-            if !is_heavy_io_active() {
-                let fresh = poll_all_awake_disk_temps();
-                if !fresh.is_empty() {
-                    if let Ok(mut guard) = map.lock() {
-                        for (k, v) in fresh {
-                            guard.insert(k, v);
+    // On Windows, do NOT blast WMI `MSFT_StorageReliabilityCounter` across all drives every 5 min:
+    // on large SAS2 expanders with SATA drives, bulk WMI storage IOCTLs can wake sleeping drives
+    // and trigger STP PHY resets (`os error 21`). Live temps on Windows are populated cleanly by
+    // the staggered, standby-safe `SMARTPoller` (`smartctl -n standby`, 3s apart, paused during
+    // heavy I/O). On Linux, `/sys/class/hwmon/drivetemp` is a passive kernel sysfs read.
+    #[cfg(target_os = "linux")]
+    {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let map = Arc::clone(live_temp_map());
+            thread::spawn(move || loop {
+                if !is_heavy_io_active() {
+                    let fresh = poll_all_awake_disk_temps();
+                    if !fresh.is_empty() {
+                        if let Ok(mut guard) = map.lock() {
+                            for (k, v) in fresh {
+                                guard.insert(k, v);
+                            }
                         }
                     }
                 }
-            }
-            thread::sleep(Duration::from_secs(300));
+                thread::sleep(Duration::from_secs(300));
+            });
         });
-    });
+    }
+}
+
+/// Tracks `disk_id`s that NIFS itself has put into standby via `put_disk_to_standby`,
+/// so NIFS wakes them one-by-one in a controlled stagger before multi-disk operations.
+fn spun_down_disks() -> &'static Mutex<std::collections::HashSet<i64>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<i64>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Wakes any HDDs that NIFS itself put into standby (`SPUN_DOWN_DISKS`) one-by-one with a
+/// 1.5s stagger before launching a multi-disk operation (parity sync or scrub) so SAS2 expanders
+/// and PSU rails are never slammed with 20-36 simultaneous spin-ups.
+///
+/// Fast-path: returns immediately (<1ms) whenever no disks are tracked as spun down.
+pub fn staggered_wake_sleeping_disks(
+    db_path: &Path,
+    mounts: &MountManager,
+    cancel: Option<&AtomicBool>,
+) {
+    let tracked_sleeping: std::collections::HashSet<i64> = spun_down_disks()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if tracked_sleeping.is_empty() {
+        return;
+    }
+    let Ok(pool) = NifsPool::open(db_path) else {
+        return;
+    };
+    let Ok(disks) = pool.db().list_disks() else {
+        return;
+    };
+    let mut woke_count = 0usize;
+    for d in &disks {
+        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if !tracked_sleeping.contains(&d.disk_id)
+            || d.state == DiskState::Offline
+            || d.state == DiskState::Retired
+        {
+            continue;
+        }
+        let dev_path = pool
+            .db()
+            .get_disk_health(d.disk_id)
+            .ok()
+            .flatten()
+            .and_then(|h| h.device_path)
+            .filter(|s| !s.trim().is_empty());
+        // Wake this single drive cleanly before moving to the next
+        let marker = d.mount_path.join(nifs_core::config::DISK_MARKER_FILENAME);
+        let _ = std::fs::read(&marker);
+        if let Some(ref dev) = dev_path {
+            // Non-standby smartctl -i issues an ATA IDENTIFY, guaranteeing spin-up even if NTFS cached the marker
+            let _ = nifs_core::poll_smartctl(dev);
+        }
+        if let Ok(mut set) = spun_down_disks().lock() {
+            set.remove(&d.disk_id);
+        }
+        mounts.record_disk_activity(d.disk_id);
+        woke_count += 1;
+        // Stagger 1.5s between sleeping drives so spin-up current & SAS PHY traffic stay smooth
+        thread::sleep(Duration::from_millis(1500));
+    }
+    if woke_count > 0 {
+        pool.log_event(
+            "INFO",
+            "POWER",
+            &format!("Staggered spin-up woke {woke_count} sleeping HDD(s) cleanly before I/O."),
+        );
+    }
 }
 
 /// Starts a single staggered, standby-safe background SMART health poller (idempotent):
@@ -653,7 +797,7 @@ pub fn ensure_temp_poller_started() {
 /// - Pauses automatically whenever a parity sync, scrub, or recovery is active (preventing
 ///   ATA/SCSI pass-through IOCTLs from draining SAS/SATA NCQ queues mid-write).
 /// - Uses `smartctl -n standby` so sleeping HDDs are NEVER woken up.
-/// - Repeats every 4 hours when idle.
+/// - Repeats every `smart_check_interval_hours` (default 4h) when idle.
 pub fn ensure_smart_poller_started(db_path: PathBuf) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -663,7 +807,10 @@ pub fn ensure_smart_poller_started(db_path: PathBuf) {
                 if !is_heavy_io_active() {
                     run_staggered_smart_pass(&db_path);
                 }
-                thread::sleep(Duration::from_secs(4 * 3600));
+                let interval_hours = NifsPool::open(&db_path)
+                    .map(|p| p.config().smart_check_interval_hours.clamp(1, 168))
+                    .unwrap_or(4);
+                thread::sleep(Duration::from_secs((interval_hours as u64) * 3600));
             }
         });
     });
@@ -696,6 +843,13 @@ fn run_staggered_smart_pass(db_path: &Path) {
         if let Some(ref dev) = dev_path {
             match nifs_core::poll_smartctl_if_awake(dev) {
                 Ok(Some(sr)) => {
+                    if let Some(t) = sr.temperature_c {
+                        if t > 0 && t < 100 {
+                            if let Ok(mut guard) = live_temp_map().lock() {
+                                guard.insert(dev.to_ascii_lowercase(), t);
+                            }
+                        }
+                    }
                     if sr.health != nifs_core::SmartHealth::Unavailable {
                         recorded = true;
                         let _ = evaluate_smart_with_history(pool.db(), &disk, &sr, &policy);
@@ -732,64 +886,30 @@ fn run_staggered_smart_pass(db_path: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn poll_all_awake_disk_temps() -> HashMap<String, i64> {
     let mut out = HashMap::new();
-    #[cfg(windows)]
-    {
-        let ps = r#"
-            Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_StorageReliabilityCounter -ErrorAction SilentlyContinue |
-            Where-Object { $null -ne $_.Temperature -and $_.Temperature -gt 0 -and $_.Temperature -lt 100 } |
-            ForEach-Object { [PSCustomObject]@{ Id = "$($_.DeviceId)"; T = [int64]$_.Temperature } } |
-            ConvertTo-Json -Compress
-        "#;
-        if let Ok(res) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .output()
-        {
-            let raw = String::from_utf8_lossy(&res.stdout);
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
-                let items = match val {
-                    serde_json::Value::Array(a) => a,
-                    obj @ serde_json::Value::Object(_) => vec![obj],
-                    _ => Vec::new(),
-                };
-                for item in items {
-                    if let (Some(id), Some(t)) = (
-                        item.get("Id").and_then(|x| x.as_str()),
-                        item.get("T").and_then(|x| x.as_i64()),
-                    ) {
-                        if t > 0 && t < 100 {
-                            out.insert(format!(r"\\.\physicaldrive{}", id.trim()), t);
-                        }
-                    }
-                }
+    if let Ok(hwmons) = std::fs::read_dir("/sys/class/hwmon") {
+        for entry in hwmons.flatten() {
+            let hp = entry.path();
+            let name = std::fs::read_to_string(hp.join("name")).unwrap_or_default();
+            if !name.trim().eq_ignore_ascii_case("drivetemp") {
+                continue;
             }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(hwmons) = std::fs::read_dir("/sys/class/hwmon") {
-            for entry in hwmons.flatten() {
-                let hp = entry.path();
-                let name = std::fs::read_to_string(hp.join("name")).unwrap_or_default();
-                if !name.trim().eq_ignore_ascii_case("drivetemp") {
-                    continue;
-                }
-                let Ok(raw_temp) = std::fs::read_to_string(hp.join("temp1_input")) else {
-                    continue;
-                };
-                let Ok(millic) = raw_temp.trim().parse::<i64>() else {
-                    continue;
-                };
-                let temp_c = millic / 1000;
-                if temp_c <= 0 || temp_c >= 100 {
-                    continue;
-                }
-                if let Ok(blocks) = std::fs::read_dir(hp.join("device/block")) {
-                    for b in blocks.flatten() {
-                        let dev_name = b.file_name().to_string_lossy().to_ascii_lowercase();
-                        out.insert(format!("/dev/{dev_name}"), temp_c);
-                    }
+            let Ok(raw_temp) = std::fs::read_to_string(hp.join("temp1_input")) else {
+                continue;
+            };
+            let Ok(millic) = raw_temp.trim().parse::<i64>() else {
+                continue;
+            };
+            let temp_c = millic / 1000;
+            if temp_c <= 0 || temp_c >= 100 {
+                continue;
+            }
+            if let Ok(blocks) = std::fs::read_dir(hp.join("device/block")) {
+                for b in blocks.flatten() {
+                    let dev_name = b.file_name().to_string_lossy().to_ascii_lowercase();
+                    out.insert(format!("/dev/{dev_name}"), temp_c);
                 }
             }
         }
@@ -1352,44 +1472,76 @@ pub fn query_disk_details(disk: &DiskRecord, health: Option<&DiskHealthRecord>) 
 /// Returns true if the physical disk is detected as an SSD (so routine 30-day surface scans
 /// can be skipped by default; SSDs rely on SMART/Wear monitoring + BLAKE3 data scrubbing).
 fn is_ssd_disk(dev_path: Option<&str>) -> bool {
-    #[cfg(target_os = "linux")]
-    if let Some(dp) = dev_path {
-        if let Some(base) = dp.strip_prefix("/dev/") {
-            let sys_path = format!("/sys/block/{base}/queue/rotational");
-            if let Ok(raw) = std::fs::read_to_string(&sys_path) {
-                if raw.trim() == "0" {
-                    return true;
-                }
-            }
+    let Some(dp) = dev_path else {
+        return false;
+    };
+    let key = dp.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    static SSD_CACHE: std::sync::OnceLock<Mutex<HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    let cache = SSD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(&v) = g.get(&key) {
+            return v;
         }
     }
-    #[cfg(windows)]
-    if let Some(dp) = dev_path {
-        if let Some(num_str) = dp.to_ascii_lowercase().strip_prefix(r"\\.\physicaldrive") {
-            if let Ok(disk_num) = num_str.parse::<u32>() {
-                let ps = format!(
-                    "(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object {{ $_.DeviceId -eq '{disk_num}' }} | Select-Object -First 1).MediaType"
-                );
-                if let Ok(out) = std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-                    .output()
-                {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_ascii_uppercase();
-                    return s == "SSD";
-                }
+
+    let detected = {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(base) = dp.strip_prefix("/dev/") {
+                let sys_path = format!("/sys/block/{base}/queue/rotational");
+                std::fs::read_to_string(&sys_path)
+                    .map(|raw| raw.trim() == "0")
+                    .unwrap_or(false)
+            } else {
+                false
             }
         }
+        #[cfg(windows)]
+        {
+            // Single batch query populates every physical drive at once (never 36 PowerShell spawns!)
+            let ps = "Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.DeviceId)=$($_.MediaType)\" }";
+            if let Ok(out) = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                .output()
+            {
+                if let Ok(mut g) = cache.lock() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Some((id, mt)) = line.trim().split_once('=') {
+                            let k = format!(r"\\.\physicaldrive{}", id.trim());
+                            g.insert(k, mt.trim().eq_ignore_ascii_case("SSD"));
+                        }
+                    }
+                    if let Some(&v) = g.get(&key) {
+                        return v;
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
+        }
+    };
+
+    if let Ok(mut g) = cache.lock() {
+        g.insert(key, detected);
     }
-    let _ = dev_path;
-    false
+    detected
 }
 
 /// Live progress snapshot for an active background surface/SMART scan job.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanProgressView {
     pub running: bool,
+    pub paused: bool,
     pub cancelled: bool,
     pub current_disk: String,
+    pub active_disk_names: Vec<String>,
     pub disk_index: usize,
     pub total_disks: usize,
     pub bytes_scanned: u64,
@@ -1431,6 +1583,14 @@ impl ScanJobManager {
         false
     }
 
+    pub fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.running))
+            .unwrap_or(false)
+    }
+
     pub fn start(
         &self,
         db_path: PathBuf,
@@ -1463,13 +1623,16 @@ impl ScanJobManager {
         if total_disks == 0 {
             return Err("No ACTIVE disks in pool to scan.".to_string());
         }
+        let max_workers = pool.config().max_concurrent_surface_scans.clamp(1, 8).min(total_disks);
 
         {
             let mut g = self.state.lock().map_err(|_| "scan lock poisoned".to_string())?;
             *g = Some(ScanProgressView {
                 running: true,
+                paused: false,
                 cancelled: false,
                 current_disk: active_disks[0].name.clone(),
+                active_disk_names: Vec::new(),
                 disk_index: 1,
                 total_disks,
                 bytes_scanned: 0,
@@ -1479,14 +1642,17 @@ impl ScanJobManager {
                 current_bytes_per_sec: 0,
                 eta_secs: None,
                 bad_sectors_found: 0,
-                status_message: format!("Starting scan on {} active disk(s)...", total_disks),
+                status_message: format!(
+                    "Starting surface scan (up to {} simultaneous disk(s))...",
+                    max_workers
+                ),
             });
         }
 
         thread::spawn(move || {
-            // Re-resolve live \\.\PhysicalDriveN mappings before SMART & surface scans so
-            // reboot/hot-plug renumbering never scans or polls the wrong physical drive.
+            let _heavy_io = HeavyIoGuard::enter();
             let _ = refresh_all_disk_device_paths(&db_path);
+
             let Ok(pool) = NifsPool::open(&db_path) else {
                 if let Ok(mut g) = state_bg.lock() {
                     *g = None;
@@ -1499,206 +1665,503 @@ impl ScanJobManager {
                 ..Default::default()
             };
             let idle_threshold_secs = (pool.config().disk_idle_minutes as u64) * 60;
+            let max_concurrent = pool.config().max_concurrent_surface_scans.clamp(1, 8);
             pool.log_event(
                 "INFO",
                 "SCAN",
                 &format!(
-                    "Background disk health scanner started across {} active disk(s) (interval={}d, idle_wait={}m, max_concurrent={}).",
-                    total_disks,
+                    "Background disk health scanner started (interval={}d, idle_wait={}m, max_concurrent={}).",
                     pool.config().surface_scan_interval_days,
                     pool.config().disk_idle_minutes,
-                    pool.config().max_concurrent_surface_scans
+                    max_concurrent
                 ),
             );
 
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+            #[derive(Clone, Default)]
+            struct WorkerSlotProgress {
+                disk_name: String,
+                bytes_scanned: u64,
+                total_bytes_est: u64,
+                bps: u64,
+                cur_bps: u64,
+                bad_sectors: u64,
+                paused_reason: Option<String>,
+            }
 
-            for (idx, disk) in active_disks.iter().enumerate() {
-                if cancel_bg.load(Ordering::Relaxed) {
-                    break;
+            struct SharedScanCoord {
+                in_flight: std::collections::HashSet<i64>,
+                completed: std::collections::HashSet<i64>,
+                /// Disks that yielded due to single-disk activity, with earliest retry time.
+                yielded_until: HashMap<i64, Instant>,
+                slots: HashMap<usize, WorkerSlotProgress>,
+                logged_pool_pause: Option<String>,
+                total_completed_count: usize,
+            }
+
+            let coord = Arc::new(Mutex::new(SharedScanCoord {
+                in_flight: std::collections::HashSet::new(),
+                completed: std::collections::HashSet::new(),
+                yielded_until: HashMap::new(),
+                slots: HashMap::new(),
+                logged_pool_pause: None,
+                total_completed_count: 0,
+            }));
+
+            let update_ui = |coord_ref: &Arc<Mutex<SharedScanCoord>>,
+                             state_ref: &Arc<Mutex<Option<ScanProgressView>>>| {
+                let Ok(c) = coord_ref.lock() else { return };
+                let Ok(mut g) = state_ref.lock() else { return };
+                let Some(ref mut st) = *g else { return };
+                if c.slots.is_empty() {
+                    st.active_disk_names.clear();
+                    if let Some(reason) = active_pool_pause_reason() {
+                        st.paused = true;
+                        st.status_message = format!("Paused for {reason} (progress saved)...");
+                    }
+                    return;
                 }
-
-                let health_rec = pool.db().get_disk_health(disk.disk_id).ok().flatten();
-                let dev_path = health_rec.as_ref().and_then(|h| h.device_path.clone());
-                let last_scan = health_rec.as_ref().and_then(|h| h.last_surface_scan_at).unwrap_or(0);
-                let scan_due = force_surface || (now_unix - last_scan >= policy.surface_scan_interval_secs);
-
-                // Estimate bytes to scan on this disk (used bytes for file-surface, or capacity for raw)
-                let est_bytes = query_fs_space(&disk.mount_path)
-                    .map(|sp| sp.used_bytes().max(1))
-                    .unwrap_or_else(|_| disk.capacity_bytes.max(1));
-
-                let disk_start = Instant::now();
-                if let Ok(mut g) = state_bg.lock() {
-                    if let Some(ref mut st) = *g {
-                        st.current_disk = disk.name.clone();
-                        st.disk_index = idx + 1;
-                        st.bytes_scanned = 0;
-                        st.total_bytes_est = est_bytes;
-                        st.percent = 0.0;
-                        st.eta_secs = None;
-                        st.status_message = format!("Checking SMART & scanning '{}'...", disk.name);
+                let mut names: Vec<String> = Vec::new();
+                let mut raw_names: Vec<String> = Vec::new();
+                let mut bytes_done = 0u64;
+                let mut bytes_est = 0u64;
+                let mut bps = 0u64;
+                let mut cur_bps = 0u64;
+                let mut bad = 0u64;
+                let mut paused_reason: Option<String> = None;
+                for s in c.slots.values() {
+                    let dpct = if s.total_bytes_est > 0 {
+                        ((s.bytes_scanned as f64 / s.total_bytes_est as f64) * 100.0).min(99.9)
+                    } else {
+                        0.0
+                    };
+                    names.push(format!("{} ({:.0}%)", s.disk_name, dpct));
+                    raw_names.push(s.disk_name.clone());
+                    bytes_done = bytes_done.saturating_add(s.bytes_scanned);
+                    bytes_est = bytes_est.saturating_add(s.total_bytes_est);
+                    bps = bps.saturating_add(s.bps);
+                    cur_bps = cur_bps.saturating_add(s.cur_bps);
+                    bad = bad.saturating_add(s.bad_sectors);
+                    if paused_reason.is_none() {
+                        paused_reason = s.paused_reason.clone();
                     }
                 }
+                names.sort();
+                raw_names.sort();
+                let pct = if bytes_est > 0 {
+                    ((bytes_done as f64 / bytes_est as f64) * 100.0).min(99.9)
+                } else {
+                    0.0
+                };
+                let rem = bytes_est.saturating_sub(bytes_done);
+                let eta_rate = if cur_bps > 0 { cur_bps } else { bps };
+                let eta = if eta_rate > 0 { Some(rem / eta_rate) } else { None };
+                st.current_disk = names.join(", ");
+                st.active_disk_names = raw_names;
+                st.paused = paused_reason.is_some();
+                st.disk_index = c.total_completed_count + c.slots.len();
+                st.bytes_scanned = bytes_done;
+                st.total_bytes_est = bytes_est;
+                st.percent = pct;
+                st.bytes_per_sec = bps;
+                st.current_bytes_per_sec = cur_bps;
+                st.eta_secs = eta;
+                st.bad_sectors_found = bad;
+                st.status_message = if let Some(reason) = paused_reason {
+                    format!("Paused for {reason} — {}", names.join(", "))
+                } else {
+                    format!("Scanning {}", names.join(", "))
+                };
+            };
 
-                // 1. Spin-down-friendly SMART poll (-n standby skips sleeping HDDs without waking them)
-                let mut should_evac = false;
-                let mut smart_recorded = false;
-                let mut drive_in_standby = false;
-                if let Some(ref dev) = dev_path {
-                    match nifs_core::poll_smartctl_if_awake(dev) {
-                        Ok(Some(sr)) => {
-                            if sr.health != nifs_core::SmartHealth::Unavailable {
-                                smart_recorded = true;
-                                if let Ok((action, _)) =
-                                    evaluate_smart_with_history(pool.db(), disk, &sr, &policy)
+            let mut handles = Vec::with_capacity(max_concurrent);
+            for worker_id in 0..max_concurrent {
+                let db_w = db_path.clone();
+                let mounts_w = Arc::clone(&mounts);
+                let cancel_w = Arc::clone(&cancel_bg);
+                let state_w = Arc::clone(&state_bg);
+                let coord_w = Arc::clone(&coord);
+                let policy_w = policy.clone();
+                let h = thread::spawn(move || {
+                    let Ok(wpool) = NifsPool::open(&db_w) else {
+                        return;
+                    };
+                    loop {
+                        if cancel_w.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // Wait cleanly in place while any pool-wide job (sync / scrub / recovery) is active
+                        if let Some(reason) = active_pool_pause_reason() {
+                            if let Ok(mut c) = coord_w.lock() {
+                                if c.logged_pool_pause.as_deref() != Some(reason.as_str()) {
+                                    c.logged_pool_pause = Some(reason.clone());
+                                    wpool.log_event(
+                                        "INFO",
+                                        "SCAN",
+                                        &format!(
+                                            "Surface scan paused for {reason} (progress saved; will resume automatically)."
+                                        ),
+                                    );
+                                }
+                            }
+                            update_ui(&coord_w, &state_w);
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        } else if let Ok(mut c) = coord_w.lock() {
+                            if c.logged_pool_pause.take().is_some() {
+                                wpool.log_event(
+                                    "INFO",
+                                    "SCAN",
+                                    "Surface scan resumed from saved checkpoint.",
+                                );
+                            }
+                        }
+
+                        // Pick next best idle disk:
+                        //   1. Partially-complete disks first (highest saved progress first!)
+                        //   2. Overdue disks next (oldest last_surface_scan_at first, never-scanned = 0 first!)
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let now_inst = Instant::now();
+                        let picked: Option<(DiskRecord, Option<nifs_core::DiskHealthRecord>)> = {
+                            let Ok(mut c) = coord_w.lock() else { break };
+                            let all_disks = wpool.db().list_disks().unwrap_or_default();
+                            let mut candidates: Vec<(bool, u64, i64, DiskRecord, Option<nifs_core::DiskHealthRecord>)> =
+                                Vec::new();
+                            for d in all_disks {
+                                if d.state != DiskState::Active {
+                                    continue;
+                                }
+                                if c.in_flight.contains(&d.disk_id) || c.completed.contains(&d.disk_id) {
+                                    continue;
+                                }
+                                if let Some(&retry_at) = c.yielded_until.get(&d.disk_id) {
+                                    if now_inst < retry_at {
+                                        continue;
+                                    }
+                                }
+                                let health = wpool.db().get_disk_health(d.disk_id).ok().flatten();
+                                let dev = health.as_ref().and_then(|h| h.device_path.as_deref());
+                                if !force_surface && is_ssd_disk(dev) {
+                                    let _ = wpool.db().record_surface_scan(d.disk_id, 0, now_unix);
+                                    c.completed.insert(d.disk_id);
+                                    continue;
+                                }
+                                let progress_bytes = health
+                                    .as_ref()
+                                    .map(|h| h.surface_scan_progress_bytes)
+                                    .unwrap_or(0);
+                                let last_scan = health
+                                    .as_ref()
+                                    .and_then(|h| h.last_surface_scan_at)
+                                    .unwrap_or(0);
+                                let is_partial = progress_bytes > 0;
+                                let is_due = force_surface
+                                    || is_partial
+                                    || (now_unix - last_scan >= policy_w.surface_scan_interval_secs);
+                                if !is_due {
+                                    continue;
+                                }
+                                if !force_surface
+                                    && idle_threshold_secs > 0
+                                    && mounts_w.disk_idle_secs(d.disk_id) < idle_threshold_secs
                                 {
-                                    if action == ScanAction::EvacuateImmediately {
+                                    continue;
+                                }
+                                candidates.push((is_partial, progress_bytes, last_scan, d, health));
+                            }
+                            // Sort: partial=true first, then highest progress_bytes desc, then oldest last_scan asc
+                            candidates.sort_by(|a, b| {
+                                b.0.cmp(&a.0)
+                                    .then_with(|| b.1.cmp(&a.1))
+                                    .then_with(|| a.2.cmp(&b.2))
+                            });
+                            if let Some((_, _, _, disk, health)) = candidates.into_iter().next() {
+                                c.in_flight.insert(disk.disk_id);
+                                c.yielded_until.remove(&disk.disk_id);
+                                Some((disk, health))
+                            } else {
+                                None
+                            }
+                        };
+
+                        let Some((disk, health_rec)) = picked else {
+                            // No idle overdue disk right now; exit worker cleanly
+                            break;
+                        };
+
+                        let dev_path = health_rec.as_ref().and_then(|h| h.device_path.clone());
+                        let resume_offset = health_rec
+                            .as_ref()
+                            .map(|h| h.surface_scan_progress_bytes)
+                            .unwrap_or(0);
+                        let initial_bad = health_rec
+                            .as_ref()
+                            .map(|h| h.surface_bad_sectors)
+                            .unwrap_or(0);
+
+                        // Estimate total bytes (raw platter capacity if raw device readable, else used bytes)
+                        let est_bytes = if dev_path
+                            .as_deref()
+                            .map(|dp| std::fs::File::open(Path::new(dp)).is_ok())
+                            .unwrap_or(false)
+                        {
+                            disk.capacity_bytes.max(1)
+                        } else {
+                            query_fs_space(&disk.mount_path)
+                                .map(|sp| sp.used_bytes().max(1))
+                                .unwrap_or_else(|_| disk.capacity_bytes.max(1))
+                        };
+
+                        if resume_offset > 0 {
+                            let pct = ((resume_offset as f64 / est_bytes as f64) * 100.0).min(99.9);
+                            wpool.log_event(
+                                "INFO",
+                                "SCAN",
+                                &format!(
+                                    "Resuming surface scan on '{}' from {:.1}% ({:.1} GiB).",
+                                    disk.name,
+                                    pct,
+                                    resume_offset as f64 / (1024.0 * 1024.0 * 1024.0)
+                                ),
+                            );
+                        } else {
+                            wpool.log_event(
+                                "INFO",
+                                "SCAN",
+                                &format!("Starting surface scan on '{}'.", disk.name),
+                            );
+                        }
+
+                        // 1. Standby-safe SMART poll before scanning
+                        let mut should_evac = false;
+                        if let Some(ref dev) = dev_path {
+                            if let Ok(Some(sr)) = nifs_core::poll_smartctl_if_awake(dev) {
+                                if sr.health != nifs_core::SmartHealth::Unavailable {
+                                    if let Ok((action, _)) =
+                                        evaluate_smart_with_history(wpool.db(), &disk, &sr, &policy_w)
+                                    {
+                                        if action == ScanAction::EvacuateImmediately {
+                                            should_evac = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Register live slot
+                        if let Ok(mut c) = coord_w.lock() {
+                            c.slots.insert(
+                                worker_id,
+                                WorkerSlotProgress {
+                                    disk_name: disk.name.clone(),
+                                    bytes_scanned: resume_offset,
+                                    total_bytes_est: est_bytes,
+                                    bps: 0,
+                                    cur_bps: 0,
+                                    bad_sectors: initial_bad,
+                                    paused_reason: None,
+                                },
+                            );
+                        }
+                        update_ui(&coord_w, &state_w);
+
+                        // 2. Resumable, checkpointed surface scan with distinct pool-pause vs single-disk yield
+                        let disk_start = Instant::now();
+                        let mut last_ui_update = Instant::now();
+                        let mut scan_rate = RollingRateMeter::new();
+                        let disk_id = disk.disk_id;
+                        let mounts_p = Arc::clone(&mounts_w);
+                        let coord_p = Arc::clone(&coord_w);
+                        let db_log_path = db_w.clone();
+                        let res = nifs_core::surface_scan_disk_resumable(
+                            wpool.db(),
+                            &disk,
+                            dev_path.as_deref(),
+                            resume_offset,
+                            initial_bad,
+                            None,
+                            Some(&cancel_w),
+                            move || {
+                                if let Some(reason) = active_pool_pause_reason() {
+                                    if let Ok(mut c) = coord_p.lock() {
+                                        if c.logged_pool_pause.as_deref() != Some(reason.as_str()) {
+                                            c.logged_pool_pause = Some(reason.clone());
+                                            if let Ok(lp) = NifsPool::open(&db_log_path) {
+                                                lp.log_event(
+                                                    "INFO",
+                                                    "SCAN",
+                                                    &format!(
+                                                        "Surface scan paused for {reason} (progress saved; will resume automatically)."
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    return nifs_core::ScanPauseAction::PauseWait;
+                                }
+                                if let Ok(mut c) = coord_p.lock() {
+                                    if c.logged_pool_pause.take().is_some() {
+                                        if let Ok(lp) = NifsPool::open(&db_log_path) {
+                                            lp.log_event(
+                                                "INFO",
+                                                "SCAN",
+                                                "Surface scan resumed from saved checkpoint.",
+                                            );
+                                        }
+                                    }
+                                }
+                                if !force_surface
+                                    && idle_threshold_secs > 0
+                                    && mounts_p.disk_idle_secs(disk_id) < idle_threshold_secs
+                                {
+                                    nifs_core::ScanPauseAction::YieldDisk
+                                } else {
+                                    nifs_core::ScanPauseAction::Continue
+                                }
+                            },
+                            |bytes_read, bad, paused| {
+                                if last_ui_update.elapsed() >= Duration::from_millis(300) {
+                                    let now = Instant::now();
+                                    last_ui_update = now;
+                                    let elapsed = disk_start.elapsed().as_secs_f64().max(0.05);
+                                    let delta_bytes = bytes_read.saturating_sub(resume_offset);
+                                    let bps = if paused {
+                                        0
+                                    } else {
+                                        (delta_bytes as f64 / elapsed) as u64
+                                    };
+                                    let (cur_bps, _) = if paused {
+                                        (0, false)
+                                    } else {
+                                        scan_rate.record(now, delta_bytes, bps)
+                                    };
+                                    if let Ok(mut c) = coord_w.lock() {
+                                        if let Some(slot) = c.slots.get_mut(&worker_id) {
+                                            slot.bytes_scanned = bytes_read;
+                                            slot.bps = bps;
+                                            slot.cur_bps = cur_bps;
+                                            slot.bad_sectors = bad;
+                                            slot.paused_reason = if paused {
+                                                active_pool_pause_reason()
+                                                    .or_else(|| Some("pool activity".to_string()))
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                    }
+                                    update_ui(&coord_w, &state_w);
+                                }
+                            },
+                        );
+
+                        // Clean up worker slot and handle outcome
+                        if let Ok(mut c) = coord_w.lock() {
+                            c.in_flight.remove(&disk_id);
+                            c.slots.remove(&worker_id);
+                            match &res {
+                                Ok((sr, nifs_core::SurfaceScanOutcome::Completed)) => {
+                                    c.completed.insert(disk_id);
+                                    c.total_completed_count += 1;
+                                    mounts_w.record_disk_activity(disk_id);
+                                    wpool.log_event(
+                                        "INFO",
+                                        "SCAN",
+                                        &format!(
+                                            "Surface scan complete on '{}' ({:.1} GiB verified, {} bad sectors).",
+                                            disk.name,
+                                            sr.bytes_read as f64 / (1024.0 * 1024.0 * 1024.0),
+                                            sr.unreadable_blocks
+                                        ),
+                                    );
+                                    if sr.unreadable_blocks >= policy_w.critical_bad_sectors {
                                         should_evac = true;
                                     }
                                 }
-                            }
-                        }
-                        Ok(None) => {
-                            // Drive is asleep in STANDBY — do NOT wake it!
-                            drive_in_standby = true;
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if !smart_recorded && !drive_in_standby {
-                    let det = query_disk_details(disk, health_rec.as_ref());
-                    if det.smart_health != "UNKNOWN" {
-                        let _ = pool.db().upsert_smart_health(
-                            disk.disk_id,
-                            &det.smart_health,
-                            det.temperature_c,
-                            det.power_on_hours,
-                            det.reallocated_sectors,
-                            det.pending_sectors,
-                            det.offline_uncorrectable,
-                            now_unix,
-                        );
-                        if det.smart_health == "CRITICAL" {
-                            should_evac = true;
-                        }
-                    }
-                }
-
-                // 2. Cancellable, idle-aware surface scan (pauses automatically if disk becomes busy;
-                //    skips routine surface scan on SSDs unless forced)
-                let ssd = is_ssd_disk(dev_path.as_deref());
-                if ssd && !force_surface {
-                    let _ = pool.db().record_surface_scan(disk.disk_id, 0, now_unix);
-                } else if scan_due && !cancel_bg.load(Ordering::Relaxed) {
-                    let mut last_ui_update = Instant::now();
-                    let mut scan_rate = RollingRateMeter::new();
-                    let disk_id = disk.disk_id;
-                    let mounts_ref = Arc::clone(&mounts);
-                    let res = surface_scan_disk_with_idle_pause(
-                        pool.db(),
-                        disk,
-                        dev_path.as_deref(),
-                        None,
-                        Some(&cancel_bg),
-                        move || {
-                            if force_surface || idle_threshold_secs == 0 {
-                                false
-                            } else {
-                                mounts_ref.disk_idle_secs(disk_id) < idle_threshold_secs
-                            }
-                        },
-                        |bytes_read, bad, paused| {
-                            if last_ui_update.elapsed() >= Duration::from_millis(250) {
-                                let now = Instant::now();
-                                last_ui_update = now;
-                                let elapsed = disk_start.elapsed().as_secs_f64().max(0.05);
-                                let bps = if paused {
-                                    0
-                                } else {
-                                    (bytes_read as f64 / elapsed) as u64
-                                };
-                                let (cur_bps, window_ready) = if paused {
-                                    (0, false)
-                                } else {
-                                    scan_rate.record(now, bytes_read, bps)
-                                };
-                                let pct = ((bytes_read as f64 / est_bytes as f64) * 100.0).min(99.9);
-                                let rem = est_bytes.saturating_sub(bytes_read);
-                                let eta_bps = if window_ready && cur_bps > 0 { cur_bps } else { bps };
-                                let eta = if eta_bps > 0 { Some(rem / eta_bps) } else { None };
-                                if let Ok(mut g) = state_bg.lock() {
-                                    if let Some(ref mut st) = *g {
-                                        st.bytes_scanned = bytes_read;
-                                        st.percent = pct;
-                                        st.bytes_per_sec = bps;
-                                        st.current_bytes_per_sec = cur_bps;
-                                        st.eta_secs = eta;
-                                        st.bad_sectors_found = bad;
-                                        st.status_message = if paused {
-                                            format!(
-                                                "Paused — '{}' is busy (waiting for {}m idle) ({}/{})",
-                                                disk.name,
-                                                idle_threshold_secs / 60,
-                                                idx + 1,
-                                                total_disks
-                                            )
-                                        } else {
-                                            format!(
-                                                "Scanning '{}' ({}/{})",
-                                                disk.name,
-                                                idx + 1,
-                                                total_disks
-                                            )
-                                        };
-                                    }
+                                Ok((sr, nifs_core::SurfaceScanOutcome::YieldedBusy)) => {
+                                    let pct = ((sr.bytes_read as f64 / est_bytes as f64) * 100.0).min(99.9);
+                                    // Cool down 30s before re-checking this busy disk so we immediately switch to another idle disk
+                                    c.yielded_until.insert(disk_id, Instant::now() + Duration::from_secs(30));
+                                    wpool.log_event(
+                                        "INFO",
+                                        "SCAN",
+                                        &format!(
+                                            "Surface scan on '{}' paused at {:.1}% due to disk activity — switching to next idle disk.",
+                                            disk.name, pct
+                                        ),
+                                    );
+                                }
+                                Ok((sr, nifs_core::SurfaceScanOutcome::Cancelled)) => {
+                                    let pct = ((sr.bytes_read as f64 / est_bytes as f64) * 100.0).min(99.9);
+                                    wpool.log_event(
+                                        "WARN",
+                                        "SCAN",
+                                        &format!(
+                                            "Surface scan on '{}' cancelled by user at {:.1}% (progress saved).",
+                                            disk.name, pct
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    c.completed.insert(disk_id);
+                                    wpool.log_event(
+                                        "WARN",
+                                        "SCAN",
+                                        &format!("Surface scan error on '{}': {e}", disk.name),
+                                    );
                                 }
                             }
-                        },
-                    );
-                    if let Ok(sr) = res {
-                        if sr.unreadable_blocks >= policy.critical_bad_sectors {
-                            should_evac = true;
+                        }
+                        update_ui(&coord_w, &state_w);
+
+                        if should_evac && auto_evacuate && !cancel_w.load(Ordering::Relaxed) {
+                            let _ = wpool.drain_disk(&disk.name);
                         }
                     }
-                }
+                });
+                handles.push(h);
+            }
 
-                if should_evac && auto_evacuate && !cancel_bg.load(Ordering::Relaxed) {
-                    let _ = pool.drain_disk(&disk.name);
-                }
+            for h in handles {
+                let _ = h.join();
             }
 
             let was_cancelled = cancel_bg.load(Ordering::Relaxed);
+            let done_cnt = coord.lock().map(|c| c.total_completed_count).unwrap_or(0);
             if was_cancelled {
-                pool.log_event("WARN", "SCAN", "Disk health scanner cancelled by user.");
+                pool.log_event(
+                    "WARN",
+                    "SCAN",
+                    "Disk health scanner cancelled by user (in-progress checkpoints saved).",
+                );
             } else {
                 pool.log_event(
                     "INFO",
                     "SCAN",
-                    &format!("Disk health scanner completed across {} disk(s).", total_disks),
+                    &format!("Disk health scanner finished ({done_cnt} disk(s) completed)."),
                 );
             }
             if let Ok(mut g) = state_bg.lock() {
                 if let Some(ref mut st) = *g {
                     st.running = false;
+                    st.paused = false;
+                    st.active_disk_names.clear();
                     st.cancelled = was_cancelled;
                     st.percent = if was_cancelled { st.percent } else { 100.0 };
                     st.eta_secs = Some(0);
                     st.status_message = if was_cancelled {
-                        "Scan cancelled by user.".to_string()
+                        "Scan cancelled by user (progress saved).".to_string()
                     } else {
-                        format!("Scan complete across {} disk(s).", total_disks)
+                        format!("Scan finished ({done_cnt} disk(s) completed).")
                     };
                 }
             }
         });
 
         Ok(format!(
-            "Scanner started in background across {} active disk(s).",
-            total_disks
+            "Scanner started in background (up to {} simultaneous disk(s)).",
+            max_workers
         ))
     }
 }
@@ -1766,20 +2229,35 @@ pub struct SyncJobProgress {
     pub last_error: Option<String>,
 }
 
-/// Starts a background thread that evaluates the pool's configured `AutoSyncConfig`
-/// (`INACTIVITY`, `DAILY`, `INTERVAL`, or `MANUAL`) every 15 seconds and launches parity syncs
-/// through `SyncJobManager` when due (and ONLY when writes have actually occurred).
+/// Starts the unified background maintenance scheduler thread (polls every 15 seconds):
+/// 1. **Auto-Sync**: evaluates `AutoSyncConfig` (`INACTIVITY`, `DAILY`, `INTERVAL`,
+///    `THRESHOLD_OR_DAILY`, `MANUAL`) and triggers parity syncs (preempting background
+///    scrubs/scans if writes need protection).
+/// 2. **Automated Daily Rolling Scrub**: when idle for `disk_idle_minutes` with no dirty stripes
+///    and >= 24h since the last scrub, runs `daily_scrub_pct`% rolling BLAKE3 scrub with auto-heal.
+/// 3. **Automated Surface Scan**: when idle for `disk_idle_minutes` with no dirty stripes,
+///    rotates through overdue active HDDs (oldest `last_surface_scan_at` first, 1 disk at a time).
+/// 4. **NIFS-Managed Idle Spin-Down**: when `idle_spindown_minutes > 0` and no heavy I/O is
+///    running, puts idle HDDs into standby via `smartctl -n standby -s standby,now` (staggered 2s
+///    apart), and wakes them one-by-one in a controlled stagger before multi-disk operations.
 pub fn spawn_auto_sync_scheduler(
     db_path: PathBuf,
     mounts: Arc<MountManager>,
     syncs: Arc<SyncJobManager>,
+    scans: Arc<ScanJobManager>,
+    scrubs: Arc<ScrubJobManager>,
+    recovers: Arc<RecoverJobManager>,
     stop: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
+        let started_at = Instant::now();
         let mut evaluator = nifs_core::AutoSyncEvaluator::new();
         let mut synced_gen: u64 = 0;
         let mut in_flight_gen: Option<u64> = None;
         let mut was_running = false;
+        let mut tick_count: u64 = 0;
+        let mut last_auto_scrub_attempt: Option<Instant> = None;
+        let mut last_auto_scan_attempt: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) {
             for _ in 0..15 {
@@ -1788,19 +2266,21 @@ pub fn spawn_auto_sync_scheduler(
                 }
                 thread::sleep(Duration::from_secs(1));
             }
+            tick_count += 1;
 
             let now = Instant::now();
             let running = syncs.is_running();
 
-            // Load current auto-sync config from SQLite (zero pool-disk I/O)
-            let cfg = match NifsPool::open(&db_path) {
-                Ok(p) => p.config().auto_sync.clone(),
+            // Load current pool config from SQLite (zero pool-disk I/O)
+            let pool_cfg = match NifsPool::open(&db_path) {
+                Ok(p) => p.config().clone(),
                 Err(_) => continue,
             };
+            let cfg = &pool_cfg.auto_sync;
 
             // Detect sync completion (auto or manual) so INTERVAL measures from completion time
             if was_running && !running {
-                evaluator.notify_sync_completed(&cfg, now);
+                evaluator.notify_sync_completed(cfg, now);
                 if let Some(g) = in_flight_gen.take() {
                     synced_gen = g;
                 } else {
@@ -1809,9 +2289,6 @@ pub fn spawn_auto_sync_scheduler(
                 }
             }
             was_running = running;
-            if running || syncs.is_paused() {
-                continue;
-            }
 
             let (cur_gen, last_write_at) = mounts.write_activity_snapshot();
             let has_live_writes = cur_gen > synced_gen;
@@ -1821,28 +2298,244 @@ pub fn spawn_auto_sync_scheduler(
                 .map(|d| d.bytes_written)
                 .fold(0u64, |acc, b| acc.saturating_add(b));
 
-            let local = nifs_core::LocalClock::now_local();
-            if evaluator.should_start_sync(
-                &cfg,
-                has_live_writes,
-                live_bytes_written,
-                last_write_at,
-                running,
-                now,
-                local,
-            ) {
-                in_flight_gen = Some(cur_gen);
-                if let Ok(pool) = NifsPool::open(&db_path) {
-                    pool.log_event(
-                        "INFO",
-                        "SYNC",
-                        &format!("Auto-sync ({}) triggered after new writes.", cfg.scheme),
-                    );
+            // 1. Auto-Sync (always highest priority)
+            if !running && !syncs.is_paused() && !recovers.is_running() {
+                let local = nifs_core::LocalClock::now_local();
+                if evaluator.should_start_sync(
+                    cfg,
+                    has_live_writes,
+                    live_bytes_written,
+                    last_write_at,
+                    running,
+                    now,
+                    local,
+                ) {
+                    // Gracefully yield background scrub for parity sync; surface scans pause
+                    // automatically in place via SyncJobManager's PoolExclusiveGuard and resume
+                    // right where they left off once the sync finishes!
+                    if scrubs.is_running() {
+                        if let Ok(pool) = NifsPool::open(&db_path) {
+                            pool.log_event(
+                                "INFO",
+                                "SCRUB",
+                                "Background scrub paused/deferred for scheduled parity sync.",
+                            );
+                        }
+                        scrubs.cancel();
+                        continue;
+                    }
+                    in_flight_gen = Some(cur_gen);
+                    if let Ok(pool) = NifsPool::open(&db_path) {
+                        pool.log_event(
+                            "INFO",
+                            "SYNC",
+                            &format!("Auto-sync ({}) triggered after new writes.", cfg.scheme),
+                        );
+                    }
+                    if syncs.start(db_path.clone(), Arc::clone(&mounts)).is_ok() {
+                        was_running = true;
+                        continue;
+                    } else {
+                        in_flight_gen = None;
+                    }
                 }
-                if syncs.start(db_path.clone(), Arc::clone(&mounts)).is_ok() {
-                    was_running = true;
-                } else {
-                    in_flight_gen = None;
+            }
+
+            let any_heavy_running = running
+                || scrubs.is_running()
+                || scans.is_running()
+                || recovers.is_running()
+                || is_heavy_io_active();
+            if any_heavy_running {
+                continue;
+            }
+
+            let idle_req = Duration::from_secs((pool_cfg.disk_idle_minutes as u64) * 60);
+            let write_idle_ok = last_write_at.map_or(true, |lw| now.saturating_duration_since(lw) >= idle_req);
+
+            // 2. Automated Daily Rolling BLAKE3 Scrub (once every 24h when idle & no dirty stripes)
+            if !syncs.is_paused()
+                && pool_cfg.daily_scrub_pct > 0.0
+                && write_idle_ok
+                && started_at.elapsed() >= Duration::from_secs(120)
+                && last_auto_scrub_attempt.map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(1800))
+            {
+                if let Ok(pool) = NifsPool::open(&db_path) {
+                    let stripes = pool.db().list_stripes().unwrap_or_default();
+                    let has_dirty = stripes.iter().any(|s| {
+                        s.state == nifs_core::StripeState::Dirty
+                            || s.state == nifs_core::StripeState::Syncing
+                    });
+                    let clean_stripes: Vec<_> = stripes
+                        .iter()
+                        .filter(|s| s.state == nifs_core::StripeState::Clean)
+                        .collect();
+                    if !has_dirty && !clean_stripes.is_empty() {
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let latest_scrub: i64 = pool
+                            .db()
+                            .conn()
+                            .query_row(
+                                "SELECT COALESCE(MAX(last_scrubbed_at), 0) FROM stripes WHERE state = 'CLEAN'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if now_unix - latest_scrub >= 86_400 {
+                            last_auto_scrub_attempt = Some(now);
+                            pool.log_event(
+                                "INFO",
+                                "SCRUB",
+                                &format!(
+                                    "Scheduled daily rolling scrub triggered ({:.1}% quota).",
+                                    pool_cfg.daily_scrub_pct
+                                ),
+                            );
+                            if scrubs
+                                .start(
+                                    db_path.clone(),
+                                    Arc::clone(&mounts),
+                                    Some(pool_cfg.daily_scrub_pct),
+                                    true,
+                                )
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Automated Multi-Disk Surface Scan (honors max_concurrent_surface_scans,
+            //    prioritizes partially-complete disks first, then oldest overdue HDDs)
+            if pool_cfg.surface_scan_interval_days > 0
+                && write_idle_ok
+                && started_at.elapsed() >= Duration::from_secs(180)
+                && last_auto_scan_attempt.map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(1800))
+            {
+                if let Ok(pool) = NifsPool::open(&db_path) {
+                    let has_dirty = pool
+                        .db()
+                        .list_stripes()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|s| {
+                            s.state == nifs_core::StripeState::Dirty
+                                || s.state == nifs_core::StripeState::Syncing
+                        });
+                    if !has_dirty {
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let interval_secs = (pool_cfg.surface_scan_interval_days as i64) * 86_400;
+                        let idle_secs_req = (pool_cfg.disk_idle_minutes as u64) * 60;
+                        let mut any_due_idle = false;
+                        for d in pool.db().list_disks().unwrap_or_default() {
+                            if d.state != DiskState::Active {
+                                continue;
+                            }
+                            let health = pool.db().get_disk_health(d.disk_id).ok().flatten();
+                            let dev = health.as_ref().and_then(|h| h.device_path.as_deref());
+                            if is_ssd_disk(dev) {
+                                continue;
+                            }
+                            let progress = health
+                                .as_ref()
+                                .map(|h| h.surface_scan_progress_bytes)
+                                .unwrap_or(0);
+                            let last_scan = health
+                                .as_ref()
+                                .and_then(|h| h.last_surface_scan_at)
+                                .unwrap_or(0);
+                            if (progress > 0 || now_unix - last_scan >= interval_secs)
+                                && mounts.disk_idle_secs(d.disk_id) >= idle_secs_req
+                            {
+                                any_due_idle = true;
+                                break;
+                            }
+                        }
+                        if any_due_idle {
+                            last_auto_scan_attempt = Some(now);
+                            if scans
+                                .start(db_path.clone(), Arc::clone(&mounts), false, false)
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. NIFS-Managed Idle HDD Spin-Down (runs every 60s when configured & pool is idle)
+            if tick_count % 4 == 0 && pool_cfg.idle_spindown_minutes > 0 {
+                let spindown_secs = (pool_cfg.idle_spindown_minutes as u64) * 60;
+                if started_at.elapsed() >= Duration::from_secs(spindown_secs) {
+                    if let Ok(pool) = NifsPool::open(&db_path) {
+                        let mut spun_count = 0usize;
+                        for d in pool.db().list_disks().unwrap_or_default() {
+                            if stop.load(Ordering::Relaxed) || is_heavy_io_active() {
+                                break;
+                            }
+                            if d.state == DiskState::Offline || d.state == DiskState::Retired {
+                                continue;
+                            }
+                            let idle = mounts.disk_idle_secs(d.disk_id);
+                            if idle < spindown_secs {
+                                if let Ok(mut set) = spun_down_disks().lock() {
+                                    set.remove(&d.disk_id);
+                                }
+                                continue;
+                            }
+                            let already_asleep = spun_down_disks()
+                                .lock()
+                                .map(|s| s.contains(&d.disk_id))
+                                .unwrap_or(false);
+                            if already_asleep {
+                                continue;
+                            }
+                            let dev = pool
+                                .db()
+                                .get_disk_health(d.disk_id)
+                                .ok()
+                                .flatten()
+                                .and_then(|h| h.device_path)
+                                .filter(|s| !s.trim().is_empty());
+                            let Some(dev) = dev else {
+                                continue;
+                            };
+                            if is_ssd_disk(Some(dev.as_str())) {
+                                continue;
+                            }
+                            match nifs_core::put_disk_to_standby(&dev) {
+                                Ok(put_to_sleep) => {
+                                    if let Ok(mut set) = spun_down_disks().lock() {
+                                        set.insert(d.disk_id);
+                                    }
+                                    if put_to_sleep {
+                                        spun_count += 1;
+                                        thread::sleep(Duration::from_secs(2));
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if spun_count > 0 {
+                            pool.log_event(
+                                "INFO",
+                                "POWER",
+                                &format!(
+                                    "Spun down {} idle HDD(s) after {}m inactivity.",
+                                    spun_count, pool_cfg.idle_spindown_minutes
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1986,11 +2679,13 @@ impl SyncJobManager {
         let pause_bg = Arc::clone(&self.pause_until);
         thread::spawn(move || {
             let _heavy_io = HeavyIoGuard::enter();
+            let _pool_excl = PoolExclusiveGuard::enter("parity sync");
             let started = Instant::now();
             let mut last_ui_update = Instant::now() - Duration::from_secs(1);
             let mut rate_meter = RollingRateMeter::new();
 
             let res = (|| -> Result<nifs_core::FullSyncReport, String> {
+                staggered_wake_sleeping_disks(&db_path, &mounts, Some(&cancel_bg));
                 let pool = NifsPool::open(&db_path).map_err(|e| e.to_string())?;
                 pool.log_event("INFO", "SYNC", "Parity sync started.");
                 pool.sync_with_controls(Some(&cancel_bg), Some(&pause_bg), |p| {
@@ -2095,6 +2790,7 @@ impl SyncJobManager {
                             pool.log_event("INFO", "BACKUP", &msg);
                         }
                     }
+                    mounts.record_pool_disks_activity(&db_path);
                     if let Ok(mut g) = state_bg.lock() {
                         if let Some(ref mut st) = *g {
                             st.running = false;
@@ -2177,6 +2873,14 @@ impl RecoverJobManager {
         self.state.lock().ok().and_then(|g| g.clone())
     }
 
+    pub fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.running))
+            .unwrap_or(false)
+    }
+
     pub fn cancel(&self) -> bool {
         let is_running = self
             .state
@@ -2245,6 +2949,7 @@ impl RecoverJobManager {
 
         thread::spawn(move || {
             let _heavy_io = HeavyIoGuard::enter();
+            let _pool_excl = PoolExclusiveGuard::enter("disk recovery");
             let started = Instant::now();
             let mut last_ui_update = Instant::now() - Duration::from_secs(1);
             let mut rate_meter = RollingRateMeter::new();
@@ -2419,6 +3124,7 @@ pub struct ScrubJobProgress {
     pub corrupt_found: u64,
     pub blocks_healed: u64,
     pub skipped_busy_stripes: usize,
+    pub active_disk_ids: Vec<i64>,
     pub percent: f64,
     pub status_message: String,
     pub last_error: Option<String>,
@@ -2438,6 +3144,14 @@ impl ScrubJobManager {
 
     pub fn progress(&self) -> Option<ScrubJobProgress> {
         self.state.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.running))
+            .unwrap_or(false)
     }
 
     pub fn cancel(&self) -> bool {
@@ -2487,7 +3201,9 @@ impl ScrubJobManager {
         let cancel_bg = Arc::clone(&self.cancel);
         thread::spawn(move || {
             let _heavy_io = HeavyIoGuard::enter();
+            let _pool_excl = PoolExclusiveGuard::enter("BLAKE3 scrub");
             let res = (|| -> Result<(nifs_core::parity::ScrubReport, usize), String> {
+                staggered_wake_sleeping_disks(&db_path, &mounts, Some(&cancel_bg));
                 let pool = NifsPool::open(&db_path).map_err(|e| e.to_string())?;
                 let total_clean = pool
                     .db()
@@ -2534,6 +3250,7 @@ impl ScrubJobManager {
                                 st.blocks_healed = p.blocks_healed;
                                 st.paused_for_busy = p.paused_for_busy;
                                 st.skipped_busy_stripes = p.skipped_busy_stripes;
+                                st.active_disk_ids = p.active_disk_ids;
                                 st.percent = pct;
                                 if !cancel_bg.load(Ordering::Relaxed) {
                                     st.status_message = if p.paused_for_busy {
@@ -2555,6 +3272,7 @@ impl ScrubJobManager {
                 .map_err(|e| e.to_string())?;
                 Ok((rep, last_skipped))
             })();
+            mounts.record_pool_disks_activity(&db_path);
 
             let was_cancelled = cancel_bg.load(Ordering::Relaxed);
             match res {

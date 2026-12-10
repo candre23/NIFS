@@ -201,6 +201,7 @@ pub struct DiskHealthRecord {
     pub last_smart_at: Option<i64>,
     pub last_surface_scan_at: Option<i64>,
     pub surface_bad_sectors: u64,
+    pub surface_scan_progress_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -251,19 +252,29 @@ impl MetadataDb {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let has_poh_col: bool = if has_event_logs > 0 {
+        let has_dirty_ranges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='stripe_dirty_ranges'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let (has_poh_col, has_scan_prog_col): (bool, bool) = if has_event_logs > 0 {
             let mut stmt = conn.prepare("PRAGMA table_info(disk_health)")?;
-            let cols = stmt
+            let cols: Vec<String> = stmt
                 .query_map([], |r| r.get::<_, String>(1))?
                 .filter_map(|x| x.ok())
-                .any(|c| c == "power_on_hours");
-            cols
+                .collect();
+            (
+                cols.iter().any(|c| c == "power_on_hours"),
+                cols.iter().any(|c| c == "surface_scan_progress_bytes"),
+            )
         } else {
-            false
+            (false, false)
         };
 
         let db = Self { conn };
-        if has_event_logs == 0 || !has_poh_col {
+        if has_event_logs == 0 || has_dirty_ranges == 0 || !has_poh_col || !has_scan_prog_col {
             db.conn.pragma_update(None, "journal_mode", "WAL")?;
             db.conn.pragma_update(None, "synchronous", "NORMAL")?;
             db.init_schema()?;
@@ -271,6 +282,12 @@ impl MetadataDb {
                 let _ = db
                     .conn
                     .execute("ALTER TABLE disk_health ADD COLUMN power_on_hours INTEGER", []);
+            }
+            if !has_scan_prog_col {
+                let _ = db.conn.execute(
+                    "ALTER TABLE disk_health ADD COLUMN surface_scan_progress_bytes INTEGER NOT NULL DEFAULT 0",
+                    [],
+                );
             }
         }
         Ok(db)
@@ -309,6 +326,14 @@ impl MetadataDb {
                 last_synced_at  INTEGER,
                 last_scrubbed_at INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS stripe_dirty_ranges (
+                stripe_id       INTEGER NOT NULL REFERENCES stripes(stripe_id) ON DELETE CASCADE,
+                start_block     INTEGER NOT NULL,
+                end_block       INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_stripe_dirty_ranges_stripe ON stripe_dirty_ranges(stripe_id);
 
             CREATE TABLE IF NOT EXISTS chunks (
                 chunk_id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -367,8 +392,9 @@ impl MetadataDb {
                 pending_sectors       INTEGER NOT NULL DEFAULT 0,
                 offline_uncorrectable INTEGER NOT NULL DEFAULT 0,
                 last_smart_at         INTEGER,
-                last_surface_scan_at  INTEGER,
-                surface_bad_sectors   INTEGER NOT NULL DEFAULT 0
+                last_surface_scan_at        INTEGER,
+                surface_bad_sectors         INTEGER NOT NULL DEFAULT 0,
+                surface_scan_progress_bytes INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS alerts (
@@ -613,10 +639,123 @@ impl MetadataDb {
 
     pub fn mark_stripe_synced(&self, stripe_id: i64, unix_ts: i64) -> Result<()> {
         self.conn.execute(
+            "DELETE FROM stripe_dirty_ranges WHERE stripe_id = ?1",
+            params![stripe_id],
+        )?;
+        self.conn.execute(
             "UPDATE stripes SET state = 'CLEAN', last_synced_at = ?1 WHERE stripe_id = ?2",
             params![unix_ts, stripe_id],
         )?;
         Ok(())
+    }
+
+    /// Marks `[start_block, end_block)` dirty on `stripe_id` for fast incremental partial-stripe sync.
+    /// Safety invariant: if `stripe_id` is ALREADY `DIRTY` with 0 recorded ranges (full-stripe dirty)
+    /// or `SYNCING`, we NEVER downgrade it to a partial range — it stays full-stripe dirty.
+    pub fn mark_stripe_range_dirty(
+        &self,
+        stripe_id: i64,
+        start_block: u64,
+        end_block: u64,
+    ) -> Result<()> {
+        if end_block <= start_block {
+            return Ok(());
+        }
+        let state_str: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM stripes WHERE stripe_id = ?1",
+                params![stripe_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match state_str.as_deref() {
+            Some("CLEAN") => {
+                self.conn.execute(
+                    "DELETE FROM stripe_dirty_ranges WHERE stripe_id = ?1",
+                    params![stripe_id],
+                )?;
+                self.conn.execute(
+                    "UPDATE stripes SET state = 'DIRTY' WHERE stripe_id = ?1",
+                    params![stripe_id],
+                )?;
+                self.conn.execute(
+                    "INSERT INTO stripe_dirty_ranges (stripe_id, start_block, end_block) VALUES (?1, ?2, ?3)",
+                    params![stripe_id, start_block as i64, end_block as i64],
+                )?;
+            }
+            Some("DIRTY") => {
+                let existing: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM stripe_dirty_ranges WHERE stripe_id = ?1",
+                    params![stripe_id],
+                    |r| r.get(0),
+                )?;
+                if existing > 0 {
+                    self.conn.execute(
+                        "INSERT INTO stripe_dirty_ranges (stripe_id, start_block, end_block) VALUES (?1, ?2, ?3)",
+                        params![stripe_id, start_block as i64, end_block as i64],
+                    )?;
+                }
+                // If existing == 0, stripe is already marked full-dirty; keep it full-dirty!
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Forces a full-stripe parity recompute on `stripe_id` (clears any partial dirty ranges).
+    pub fn mark_stripe_full_dirty(&self, stripe_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM stripe_dirty_ranges WHERE stripe_id = ?1",
+            params![stripe_id],
+        )?;
+        self.conn.execute(
+            "UPDATE stripes SET state = 'DIRTY' WHERE stripe_id = ?1",
+            params![stripe_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns merged, sorted dirty block ranges `[start, end)` clamped to `num_blocks`,
+    /// or `Ok(None)` if this stripe requires a full-stripe parity recompute.
+    pub fn get_stripe_dirty_ranges(
+        &self,
+        stripe_id: i64,
+        num_blocks: u64,
+    ) -> Result<Option<Vec<(u64, u64)>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT start_block, end_block
+             FROM stripe_dirty_ranges
+             WHERE stripe_id = ?1
+             ORDER BY start_block ASC, end_block ASC",
+        )?;
+        let raw: Vec<(u64, u64)> = stmt
+            .query_map(params![stripe_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (s, e) in raw {
+            let s = s.min(num_blocks);
+            let e = e.min(num_blocks);
+            if e <= s {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        Ok(Some(merged))
     }
 
     pub fn mark_stripe_scrubbed(&self, stripe_id: i64, unix_ts: i64) -> Result<()> {
@@ -628,6 +767,10 @@ impl MetadataDb {
     }
 
     pub fn update_stripe_parity_shards(&self, stripe_id: i64, parity_shards: usize) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM stripe_dirty_ranges WHERE stripe_id = ?1",
+            params![stripe_id],
+        )?;
         self.conn.execute(
             "UPDATE stripes SET parity_shards = ?1, state = 'DIRTY' WHERE stripe_id = ?2",
             params![parity_shards as i64, stripe_id],
@@ -1020,21 +1163,29 @@ impl MetadataDb {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn delete_extents_for_file(&self, file_id: i64) -> Result<Vec<i64>> {
+    /// Deletes all extents for `file_id`, returning `(stripe_id, chunk_offset, length_bytes)`
+    /// for each removed extent so the allocator can record exact dirty block ranges.
+    pub fn delete_extents_for_file_with_ranges(&self, file_id: i64) -> Result<Vec<(i64, u64, u64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT c.stripe_id
+            "SELECT c.stripe_id, fe.chunk_offset, fe.length_bytes
              FROM file_extents fe
              JOIN chunks c ON c.chunk_id = fe.chunk_id
              WHERE fe.file_id = ?1",
         )?;
-        let stripe_ids: Vec<i64> = stmt
-            .query_map(params![file_id], |r| r.get(0))?
+        let rows: Vec<(i64, u64, u64)> = stmt
+            .query_map(params![file_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.conn.execute(
             "DELETE FROM file_extents WHERE file_id = ?1",
             params![file_id],
         )?;
-        Ok(stripe_ids)
+        Ok(rows)
     }
 
     /// Removes DATA chunks that have zero `file_extents`, recalculates `used_bytes` for
@@ -1232,6 +1383,29 @@ impl MetadataDb {
         }
     }
 
+    /// Loads all stored BLAKE3 block hashes for a single chunk in one SQLite query,
+    /// avoiding hundreds of thousands of per-block queries during stripe scrubs.
+    pub fn list_block_hashes_for_chunk(&self, chunk_id: i64) -> Result<std::collections::HashMap<u64, [u8; 32]>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT block_index, blake3_hash FROM block_hashes WHERE chunk_id = ?1",
+        )?;
+        let mut map = std::collections::HashMap::new();
+        let rows = stmt.query_map(params![chunk_id], |r| {
+            let bidx: i64 = r.get(0)?;
+            let raw: Vec<u8> = r.get(1)?;
+            Ok((bidx, raw))
+        })?;
+        for row in rows {
+            let (bidx, raw) = row?;
+            if bidx >= 0 && raw.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                map.insert(bidx as u64, arr);
+            }
+        }
+        Ok(map)
+    }
+
     pub fn create_volume(
         &self,
         name: &str,
@@ -1313,7 +1487,8 @@ impl MetadataDb {
             .query_row(
                 "SELECT disk_id, device_path, smart_health, temperature_c, power_on_hours,
                         reallocated_sectors, pending_sectors, offline_uncorrectable,
-                        last_smart_at, last_surface_scan_at, surface_bad_sectors
+                        last_smart_at, last_surface_scan_at, surface_bad_sectors,
+                        surface_scan_progress_bytes
                  FROM disk_health WHERE disk_id = ?1",
                 params![disk_id],
                 |r| {
@@ -1329,6 +1504,7 @@ impl MetadataDb {
                         last_smart_at: r.get(8)?,
                         last_surface_scan_at: r.get(9)?,
                         surface_bad_sectors: r.get::<_, i64>(10)? as u64,
+                        surface_scan_progress_bytes: r.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
                     })
                 },
             )
@@ -1341,7 +1517,8 @@ impl MetadataDb {
         let mut stmt = self.conn.prepare(
             "SELECT disk_id, device_path, smart_health, temperature_c, power_on_hours,
                     reallocated_sectors, pending_sectors, offline_uncorrectable,
-                    last_smart_at, last_surface_scan_at, surface_bad_sectors
+                    last_smart_at, last_surface_scan_at, surface_bad_sectors,
+                    surface_scan_progress_bytes
              FROM disk_health",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1357,6 +1534,7 @@ impl MetadataDb {
                 last_smart_at: r.get(8)?,
                 last_surface_scan_at: r.get(9)?,
                 surface_bad_sectors: r.get::<_, i64>(10)? as u64,
+                surface_scan_progress_bytes: r.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
             })
         })?;
         let mut map = std::collections::HashMap::new();
@@ -1407,12 +1585,32 @@ impl MetadataDb {
 
     pub fn record_surface_scan(&self, disk_id: i64, bad_sectors: u64, ts: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO disk_health (disk_id, last_surface_scan_at, surface_bad_sectors)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO disk_health (disk_id, last_surface_scan_at, surface_bad_sectors, surface_scan_progress_bytes)
+             VALUES (?1, ?2, ?3, 0)
              ON CONFLICT(disk_id) DO UPDATE SET
                 last_surface_scan_at = excluded.last_surface_scan_at,
-                surface_bad_sectors = excluded.surface_bad_sectors",
+                surface_bad_sectors = excluded.surface_bad_sectors,
+                surface_scan_progress_bytes = 0",
             params![disk_id, ts, bad_sectors as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Persists an in-progress surface scan byte offset so paused or interrupted scans resume
+    /// cleanly from their last checkpoint instead of restarting at 0%.
+    pub fn update_surface_scan_progress(
+        &self,
+        disk_id: i64,
+        progress_bytes: u64,
+        bad_sectors: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO disk_health (disk_id, surface_bad_sectors, surface_scan_progress_bytes)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(disk_id) DO UPDATE SET
+                surface_bad_sectors = excluded.surface_bad_sectors,
+                surface_scan_progress_bytes = excluded.surface_scan_progress_bytes",
+            params![disk_id, bad_sectors as i64, progress_bytes as i64],
         )?;
         Ok(())
     }

@@ -86,6 +86,7 @@ pub struct PoolSummary {
     pub smart_check_interval_hours: u32,
     pub daily_scrub_pct: f64,
     pub disk_idle_minutes: u32,
+    pub idle_spindown_minutes: u32,
     pub notifications: NotificationView,
     pub db_backups: DbBackupView,
     pub auto_sync: AutoSyncView,
@@ -133,6 +134,7 @@ pub struct DiskView {
     pub offline_uncorrectable: u64,
     pub surface_bad_sectors: u64,
     pub last_surface_scan_at: Option<i64>,
+    pub surface_scan_progress_bytes: u64,
     pub scrubbed_stripes_30d: usize,
     pub total_stripes_on_disk: usize,
     pub scrub_pct_30d: f64,
@@ -180,6 +182,8 @@ pub struct MaintenanceConfigReq {
     pub smart_check_interval_hours: u32,
     pub daily_scrub_pct: f64,
     pub disk_idle_minutes: u32,
+    #[serde(default)]
+    pub idle_spindown_minutes: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -810,6 +814,10 @@ pub fn build_state(
             offline_uncorrectable: health.as_ref().map(|h| h.offline_uncorrectable).unwrap_or(0),
             surface_bad_sectors: health.as_ref().map(|h| h.surface_bad_sectors).unwrap_or(0),
             last_surface_scan_at: health.as_ref().and_then(|h| h.last_surface_scan_at),
+            surface_scan_progress_bytes: health
+                .as_ref()
+                .map(|h| h.surface_scan_progress_bytes)
+                .unwrap_or(0),
             scrubbed_stripes_30d,
             total_stripes_on_disk,
             scrub_pct_30d,
@@ -885,6 +893,7 @@ pub fn build_state(
             smart_check_interval_hours: st.config.smart_check_interval_hours,
             daily_scrub_pct: st.config.daily_scrub_pct,
             disk_idle_minutes: st.config.disk_idle_minutes,
+            idle_spindown_minutes: st.config.idle_spindown_minutes,
             notifications: NotificationView {
                 min_severity: st.config.notifications.min_severity,
                 webhook_url: st.config.notifications.webhook_url,
@@ -953,17 +962,37 @@ pub fn export_logs_text(db_path: &Path) -> Result<String, String> {
         return Ok("No NIFS pool database initialized yet.\n".to_string());
     }
     let pool = NifsPool::open(db_path).map_err(|e| e.to_string())?;
-    let mut rows = pool
+    let limit = pool.config().log_max_entries;
+    let logs = pool
         .db()
-        .list_logs(pool.config().log_max_entries)
+        .list_logs(limit)
         .map_err(|e| e.to_string())?;
-    rows.reverse(); // chronological oldest -> newest for log file export
-    let mut out = String::new();
-    for r in rows {
-        out.push_str(&format!(
-            "[{}] [{}] [{}] {}\n",
-            r.created_at, r.level, r.category, r.message
+    let alerts = pool
+        .db()
+        .list_alerts(true)
+        .unwrap_or_default();
+
+    // Merge event_logs + alerts chronologically so exported logs match the Web UI timeline
+    // (including CRITICAL sync/scrub/recovery failures and missing-disk alerts).
+    let mut combined: Vec<(i64, String, String, String)> =
+        Vec::with_capacity(logs.len() + alerts.len());
+    for r in logs {
+        combined.push((r.created_at, r.level, r.category, r.message));
+    }
+    for a in alerts {
+        let ack = if a.acknowledged { " [ACK]" } else { "" };
+        combined.push((
+            a.created_at,
+            a.severity,
+            "ALERT".to_string(),
+            format!("{}{}", a.message, ack),
         ));
+    }
+    combined.sort_by_key(|(ts, _, _, _)| *ts);
+
+    let mut out = String::new();
+    for (ts, lvl, cat, msg) in combined {
+        out.push_str(&format!("[{}] [{}] [{}] {}\n", ts, lvl, cat, msg));
     }
     Ok(out)
 }
@@ -1465,14 +1494,21 @@ pub fn handle_post(
             cfg.smart_check_interval_hours = req.smart_check_interval_hours.clamp(1, 168);
             cfg.daily_scrub_pct = req.daily_scrub_pct.clamp(0.1, 100.0);
             cfg.disk_idle_minutes = req.disk_idle_minutes.min(240);
+            cfg.idle_spindown_minutes = req.idle_spindown_minutes.min(1440);
             pool.db().save_config(&cfg).map_err(|e| e.to_string())?;
+            let spindown_label = if cfg.idle_spindown_minutes == 0 {
+                "off".to_string()
+            } else {
+                format!("{}m", cfg.idle_spindown_minutes)
+            };
             let msg = format!(
-                "Maintenance schedule saved (surface every {}d, max {} concurrent, SMART every {}h, daily scrub {:.1}%, idle wait {}m)",
+                "Maintenance schedule saved (surface every {}d, max {} concurrent, SMART every {}h, daily scrub {:.1}%, idle wait {}m, HDD spin-down {})",
                 cfg.surface_scan_interval_days,
                 cfg.max_concurrent_surface_scans,
                 cfg.smart_check_interval_hours,
                 cfg.daily_scrub_pct,
-                cfg.disk_idle_minutes
+                cfg.disk_idle_minutes,
+                spindown_label
             );
             pool.log_event("INFO", "POOL", &msg);
             Ok(msg)

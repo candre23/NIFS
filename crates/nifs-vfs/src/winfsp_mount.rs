@@ -13,27 +13,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, LUID, NTSTATUS,
-    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE,
-    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNSUCCESSFUL,
-};
-use windows::Win32::Security::{
-    AdjustTokenPrivileges, GetFileSecurityW, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, LookupPrivilegeValueW,
-    SetFileSecurityW, ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
-    LUID_AND_ATTRIBUTES, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
-    SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    FILETIME, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY,
+    STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_MEDIA_WRITE_PROTECTED,
+    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_UNSUCCESSFUL,
 };
 use windows::Win32::Storage::FileSystem::{
     SetFileAttributesW, SetFileTime, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use winfsp::filesystem::{
-    DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext,
-    ModificationDescriptor, OpenFileInfo, VolumeInfo, WideNameInfo,
+    DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
+    VolumeInfo, WideNameInfo,
 };
 use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::service::FileSystemServiceBuilder;
@@ -44,9 +35,31 @@ use crate::router::PoolVfs;
 use crate::worker::BackgroundWorker;
 
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const FSP_CLEANUP_DELETE: u32 = 0x01;
+/// Safe basic Windows attributes to pass through (READONLY | HIDDEN | SYSTEM | DIRECTORY | ARCHIVE | NORMAL | NOT_CONTENT_INDEXED).
+/// Strips REPARSE_POINT, SPARSE_FILE, OFFLINE, COMPRESSED, ENCRYPTED, etc. that can confuse SMB/ShellExecute.
+const SAFE_ATTR_MASK: u32 = 0x0000_20B7;
 const WINDOWS_TICK: u64 = 10_000_000;
 const SEC_TO_UNIX_EPOCH: u64 = 11_644_473_600;
+
+/// Deterministic, non-zero 64-bit FileId (`index_number`) for a virtual pool path so SMB2/Win10
+/// clients never see colliding `FileId = 0` across files and directories.
+fn vpath_index_number(vpath: &str) -> u64 {
+    let norm = vpath.trim_matches('/').to_ascii_lowercase();
+    if norm.is_empty() {
+        return 1;
+    }
+    let h = blake3::hash(norm.as_bytes());
+    let b = h.as_bytes();
+    let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    if v <= 1 { 2 } else { v }
+}
+
+fn access_requests_write(granted_access: u32) -> bool {
+    // GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER
+    (granted_access & 0x500D_0106) != 0
+}
 
 fn system_time_to_filetime(t: Option<SystemTime>) -> u64 {
     let Some(st) = t else { return 0 };
@@ -71,6 +84,25 @@ fn u16_to_vpath(name: &U16CStr) -> String {
     s.replace('\\', "/")
 }
 
+/// Splits an NTFS Alternate Data Stream suffix (e.g. `Vault/movie.mkv:Zone.Identifier:$DATA`)
+/// into `(base_vpath, Some(":Zone.Identifier"))`. Default `::$DATA` returns `None`.
+fn split_ads_vpath(vpath: &str) -> (&str, Option<String>) {
+    let Some((base, rest)) = vpath.split_once(':') else {
+        return (vpath, None);
+    };
+    let stream_name = rest.split(':').next().unwrap_or("");
+    if stream_name.is_empty() || stream_name.eq_ignore_ascii_case("$DATA") {
+        return (base, None);
+    }
+    (base, Some(format!(":{stream_name}")))
+}
+
+fn join_ads_real_path(base_real: &Path, stream_suffix: &str) -> PathBuf {
+    let mut os = base_real.as_os_str().to_os_string();
+    os.push(stream_suffix);
+    PathBuf::from(os)
+}
+
 fn set_dir_info_name(dir_info: &mut DirInfo<255>, name: &str) -> winfsp::Result<()> {
     // IMPORTANT: WinFsp's FSP_FSCTL_DIR_INFO.Size must NOT include a trailing NUL character.
     // winfsp-rs 0.12's `DirInfo::set_name()` appends a NUL and includes it in `Size`, which
@@ -85,152 +117,6 @@ fn path_to_wide(path: &Path) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
-}
-
-/// Reads the native NTFS OWNER|GROUP|DACL security descriptor from `path` into `security_descriptor`.
-/// Returns the descriptor size in bytes, or `STATUS_BUFFER_OVERFLOW` if the caller's buffer is too small.
-fn read_file_security(path: &Path, security_descriptor: Option<&mut [c_void]>) -> winfsp::Result<u64> {
-    let wide = path_to_wide(path);
-    let info = OWNER_SECURITY_INFORMATION.0
-        | GROUP_SECURITY_INFORMATION.0
-        | DACL_SECURITY_INFORMATION.0;
-    let mut needed: u32 = 0;
-
-    let (buf_ptr, buf_len) = match security_descriptor {
-        Some(buf) if !buf.is_empty() => (PSECURITY_DESCRIPTOR(buf.as_mut_ptr()), buf.len() as u32),
-        _ => (PSECURITY_DESCRIPTOR(std::ptr::null_mut()), 0),
-    };
-
-    let ok = unsafe {
-        GetFileSecurityW(
-            PCWSTR(wide.as_ptr()),
-            info,
-            Some(buf_ptr),
-            buf_len,
-            &mut needed,
-        )
-    };
-    if ok.as_bool() {
-        Ok(needed as u64)
-    } else {
-        let err = unsafe { GetLastError() };
-        if err == ERROR_INSUFFICIENT_BUFFER {
-            if buf_len == 0 {
-                Ok(needed as u64)
-            } else {
-                Err(STATUS_BUFFER_OVERFLOW.into())
-            }
-        } else {
-            // Non-NTFS or restricted fallback: report 0 bytes rather than breaking file opens
-            Ok(0)
-        }
-    }
-}
-
-/// Enables `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`, and `SeBackupPrivilege` on the
-/// current process token. Required when NIFS runs as a Windows Service (`NT AUTHORITY\SYSTEM`)
-/// so `SetFileSecurityW` can assign an interactive user's SID as the owner of newly created
-/// folders such as `$RECYCLE.BIN\<USER-SID>` instead of failing with `ERROR_INVALID_OWNER`.
-fn enable_service_privileges() {
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-        .is_err()
-        {
-            return;
-        }
-        for priv_name in [SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SE_BACKUP_NAME] {
-            let mut luid = LUID::default();
-            if LookupPrivilegeValueW(PCWSTR::null(), priv_name, &mut luid).is_ok() {
-                let tp = TOKEN_PRIVILEGES {
-                    PrivilegeCount: 1,
-                    Privileges: [LUID_AND_ATTRIBUTES {
-                        Luid: luid,
-                        Attributes: SE_PRIVILEGE_ENABLED,
-                    }],
-                };
-                let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
-            }
-        }
-        let _ = CloseHandle(token);
-    }
-}
-
-/// Applies a Windows security descriptor modification (`SetFileSecurityW`) to `path`.
-fn apply_file_security(path: &Path, security_information: u32, sd_ptr: *mut c_void) -> winfsp::Result<()> {
-    if sd_ptr.is_null() || security_information == 0 {
-        return Ok(());
-    }
-    let wide = path_to_wide(path);
-    let ok = unsafe {
-        SetFileSecurityW(
-            PCWSTR(wide.as_ptr()),
-            OBJECT_SECURITY_INFORMATION(security_information),
-            PSECURITY_DESCRIPTOR(sd_ptr),
-        )
-    };
-    if ok.as_bool() {
-        return Ok(());
-    }
-    // Fallback for non-elevated interactive mounts lacking SeRestorePrivilege:
-    // if OWNER/GROUP assignment failed but DACL was also requested, still apply the DACL.
-    if (security_information & DACL_SECURITY_INFORMATION.0) != 0
-        && security_information != DACL_SECURITY_INFORMATION.0
-    {
-        let ok_dacl = unsafe {
-            SetFileSecurityW(
-                PCWSTR(wide.as_ptr()),
-                DACL_SECURITY_INFORMATION,
-                PSECURITY_DESCRIPTOR(sd_ptr),
-            )
-        };
-        if ok_dacl.as_bool() {
-            return Ok(());
-        }
-    }
-    Err(STATUS_ACCESS_DENIED.into())
-}
-
-/// Applies an initial security descriptor passed to `create()` (e.g., Recycle Bin creating
-/// `$RECYCLE.BIN\<USER-SID>` with a per-user Owner/DACL).
-fn apply_initial_security_descriptor(path: &Path, sd: &[c_void]) {
-    if sd.is_empty() {
-        return;
-    }
-    let sd_ptr = PSECURITY_DESCRIPTOR(sd.as_ptr() as *mut c_void);
-    let mut flags: u32 = 0;
-    unsafe {
-        let mut owner = PSID::default();
-        let mut owner_defaulted = windows::core::BOOL(0);
-        if GetSecurityDescriptorOwner(sd_ptr, &mut owner, &mut owner_defaulted).is_ok()
-            && !owner.0.is_null()
-        {
-            flags |= OWNER_SECURITY_INFORMATION.0;
-        }
-        let mut group = PSID::default();
-        let mut group_defaulted = windows::core::BOOL(0);
-        if GetSecurityDescriptorGroup(sd_ptr, &mut group, &mut group_defaulted).is_ok()
-            && !group.0.is_null()
-        {
-            flags |= GROUP_SECURITY_INFORMATION.0;
-        }
-        let mut dacl_present = windows::core::BOOL(0);
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut dacl_defaulted = windows::core::BOOL(0);
-        if GetSecurityDescriptorDacl(sd_ptr, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-            .is_ok()
-            && dacl_present.as_bool()
-        {
-            flags |= DACL_SECURITY_INFORMATION.0;
-        }
-    }
-    if flags != 0 {
-        let _ = apply_file_security(path, flags, sd.as_ptr() as *mut c_void);
-    }
 }
 
 /// Applies Windows file attributes (`HIDDEN`, `SYSTEM`, `READONLY`, `ARCHIVE`, etc.) to `path`.
@@ -279,17 +165,19 @@ fn set_win_file_times(f: &File, creation: u64, access: u64, write: u64) {
 
 fn fill_file_info_from_meta(
     info: &mut FileInfo,
+    vpath: &str,
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
     read_only: bool,
     raw_attrs: u32,
 ) {
-    let mut attrs = if raw_attrs != 0 {
+    let masked = raw_attrs & SAFE_ATTR_MASK;
+    let mut attrs = if masked != 0 {
         if is_dir {
-            raw_attrs | FILE_ATTRIBUTE_DIRECTORY.0
+            (masked | FILE_ATTRIBUTE_DIRECTORY.0) & !FILE_ATTRIBUTE_NORMAL.0
         } else {
-            raw_attrs & !FILE_ATTRIBUTE_DIRECTORY.0
+            masked & !FILE_ATTRIBUTE_DIRECTORY.0
         }
     } else if is_dir {
         FILE_ATTRIBUTE_DIRECTORY.0
@@ -308,7 +196,7 @@ fn fill_file_info_from_meta(
     info.last_access_time = ft;
     info.last_write_time = ft;
     info.change_time = ft;
-    info.index_number = 0;
+    info.index_number = vpath_index_number(vpath);
     info.hard_links = 0;
     info.ea_size = 0;
 }
@@ -340,13 +228,14 @@ impl WinFspAdapter {
     fn refresh_info(&self, ctx: &WinFspFileContext, info: &mut FileInfo) -> winfsp::Result<()> {
         let ro = self.vfs.volume().read_only;
         if ctx.is_dir {
+            let is_root = ctx.vpath.trim_matches('/').is_empty();
             let (modified, attrs) = ctx
                 .real_path
                 .as_ref()
                 .and_then(|p| fs::metadata(p).ok())
-                .map(|m| (m.modified().ok(), m.file_attributes()))
+                .map(|m| (m.modified().ok(), if is_root { 0 } else { m.file_attributes() }))
                 .unwrap_or((Some(SystemTime::now()), 0));
-            fill_file_info_from_meta(info, true, 0, modified, ro, attrs);
+            fill_file_info_from_meta(info, &ctx.vpath, true, 0, modified, ro, attrs);
             return Ok(());
         }
         if let Some(ref f_mtx) = ctx.file {
@@ -355,6 +244,7 @@ impl WinFspAdapter {
                     let meta = f.metadata().map_err(io_err_to_fsp)?;
                     fill_file_info_from_meta(
                         info,
+                        &ctx.vpath,
                         false,
                         meta.len(),
                         meta.modified().ok(),
@@ -368,6 +258,7 @@ impl WinFspAdapter {
         let st = self.vfs.stat(&ctx.vpath).map_err(io_err_to_fsp)?;
         fill_file_info_from_meta(
             info,
+            &ctx.vpath,
             st.is_dir,
             st.size_bytes,
             st.modified,
@@ -387,13 +278,27 @@ impl FileSystemContext for WinFspAdapter {
         security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
-        let vpath = u16_to_vpath(file_name);
-        let st = self.vfs.stat(&vpath).map_err(io_err_to_fsp)?;
-        let mut attrs = if st.file_attributes != 0 {
+        let raw_vpath = u16_to_vpath(file_name);
+        let (vpath_str, ads_opt) = split_ads_vpath(&raw_vpath);
+        if let Some(stream_suffix) = ads_opt {
+            let base_st = self.vfs.stat(vpath_str).map_err(io_err_to_fsp)?;
+            let ads_path = join_ads_real_path(&base_st.real_path, &stream_suffix);
+            let meta = fs::metadata(&ads_path).map_err(io_err_to_fsp)?;
+            let attrs = (meta.file_attributes() & SAFE_ATTR_MASK) & !FILE_ATTRIBUTE_DIRECTORY.0;
+            let _ = security_descriptor;
+            return Ok(FileSecurity {
+                reparse: false,
+                sz_security_descriptor: 0,
+                attributes: if attrs != 0 { attrs } else { FILE_ATTRIBUTE_NORMAL.0 },
+            });
+        }
+        let st = self.vfs.stat(vpath_str).map_err(io_err_to_fsp)?;
+        let masked = st.file_attributes & SAFE_ATTR_MASK;
+        let mut attrs = if masked != 0 {
             if st.is_dir {
-                st.file_attributes | FILE_ATTRIBUTE_DIRECTORY.0
+                (masked | FILE_ATTRIBUTE_DIRECTORY.0) & !FILE_ATTRIBUTE_NORMAL.0
             } else {
-                st.file_attributes & !FILE_ATTRIBUTE_DIRECTORY.0
+                masked & !FILE_ATTRIBUTE_DIRECTORY.0
             }
         } else if st.is_dir {
             FILE_ATTRIBUTE_DIRECTORY.0
@@ -403,7 +308,8 @@ impl FileSystemContext for WinFspAdapter {
         if self.vfs.volume().read_only && !st.is_dir {
             attrs |= FILE_ATTRIBUTE_READONLY.0;
         }
-        let sz_sd = read_file_security(&st.real_path, security_descriptor)?;
+        let sz_sd = 0u64;
+        let _ = security_descriptor;
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: sz_sd,
@@ -414,16 +320,62 @@ impl FileSystemContext for WinFspAdapter {
     fn open(
         &self,
         file_name: &U16CStr,
-        _create_options: u32,
-        _granted_access: u32,
+        create_options: u32,
+        granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
-        let vpath = u16_to_vpath(file_name);
-        let st = self.vfs.stat(&vpath).map_err(io_err_to_fsp)?;
+        let raw_vpath = u16_to_vpath(file_name);
+        let (vpath_str, ads_opt) = split_ads_vpath(&raw_vpath);
         let ro = self.vfs.volume().read_only;
+
+        if let Some(stream_suffix) = ads_opt {
+            let base_st = self.vfs.stat(vpath_str).map_err(io_err_to_fsp)?;
+            let ads_path = join_ads_real_path(&base_st.real_path, &stream_suffix);
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            if !ro && access_requests_write(granted_access) {
+                opts.write(true);
+            }
+            let f = opts
+                .open(&ads_path)
+                .or_else(|_| OpenOptions::new().read(true).open(&ads_path))
+                .map_err(io_err_to_fsp)?;
+            let meta = f.metadata().map_err(io_err_to_fsp)?;
+            fill_file_info_from_meta(
+                file_info.as_mut(),
+                &raw_vpath,
+                false,
+                meta.len(),
+                meta.modified().ok(),
+                ro,
+                meta.file_attributes(),
+            );
+            return Ok(WinFspFileContext {
+                vpath: raw_vpath,
+                real_path: Some(ads_path.clone()),
+                is_dir: false,
+                file: Some(Mutex::new(OpenFileHandle {
+                    file: Some(f),
+                    real_path: ads_path,
+                    disk_id: base_st.disk_id,
+                })),
+                dir_buffer: DirBuffer::new(),
+                delete_on_close: AtomicBool::new(false),
+            });
+        }
+
+        let vpath = vpath_str.to_string();
+        let st = self.vfs.stat(&vpath).map_err(io_err_to_fsp)?;
+        if (create_options & FILE_DIRECTORY_FILE) != 0 && !st.is_dir {
+            return Err(STATUS_NOT_A_DIRECTORY.into());
+        }
+        if (create_options & FILE_NON_DIRECTORY_FILE) != 0 && st.is_dir {
+            return Err(STATUS_FILE_IS_A_DIRECTORY.into());
+        }
 
         fill_file_info_from_meta(
             file_info.as_mut(),
+            &vpath,
             st.is_dir,
             st.size_bytes,
             st.modified,
@@ -443,7 +395,7 @@ impl FileSystemContext for WinFspAdapter {
         } else {
             let mut opts = OpenOptions::new();
             opts.read(true);
-            if !ro {
+            if !ro && access_requests_write(granted_access) {
                 opts.write(true);
             }
             let f = opts
@@ -482,20 +434,47 @@ impl FileSystemContext for WinFspAdapter {
         if self.vfs.volume().read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
-        let vpath = u16_to_vpath(file_name);
+        let raw_vpath = u16_to_vpath(file_name);
+        let (vpath_str, ads_opt) = split_ads_vpath(&raw_vpath);
+        if let Some(stream_suffix) = ads_opt {
+            let base_st = self.vfs.stat(vpath_str).map_err(io_err_to_fsp)?;
+            let ads_path = join_ads_real_path(&base_st.real_path, &stream_suffix);
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&ads_path)
+                .map_err(io_err_to_fsp)?;
+            let meta = f.metadata().ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let attrs = meta.as_ref().map(|m| m.file_attributes()).unwrap_or(0);
+            fill_file_info_from_meta(file_info.as_mut(), &raw_vpath, false, len, modified, false, attrs);
+            return Ok(WinFspFileContext {
+                vpath: raw_vpath,
+                real_path: Some(ads_path.clone()),
+                is_dir: false,
+                file: Some(Mutex::new(OpenFileHandle {
+                    file: Some(f),
+                    real_path: ads_path,
+                    disk_id: base_st.disk_id,
+                })),
+                dir_buffer: DirBuffer::new(),
+                delete_on_close: AtomicBool::new(false),
+            });
+        }
+        let vpath = vpath_str.to_string();
         let is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
 
         if is_dir {
             self.vfs.mkdir(&vpath).map_err(io_err_to_fsp)?;
             let st = self.vfs.stat(&vpath).map_err(io_err_to_fsp)?;
             set_win_attributes(&st.real_path, file_attributes, true);
-            if let Some(sd) = security_descriptor {
-                apply_initial_security_descriptor(&st.real_path, sd);
-            }
+            let _ = security_descriptor;
             let attrs = fs::metadata(&st.real_path)
                 .map(|m| m.file_attributes())
                 .unwrap_or(st.file_attributes);
-            fill_file_info_from_meta(file_info.as_mut(), true, 0, st.modified, false, attrs);
+            fill_file_info_from_meta(file_info.as_mut(), &vpath, true, 0, st.modified, false, attrs);
             Ok(WinFspFileContext {
                 vpath,
                 real_path: Some(st.real_path),
@@ -510,9 +489,7 @@ impl FileSystemContext for WinFspAdapter {
                 .create_empty_file_with_hint(&vpath, allocation_size)
                 .map_err(io_err_to_fsp)?;
             set_win_attributes(&real_path, file_attributes, false);
-            if let Some(sd) = security_descriptor {
-                apply_initial_security_descriptor(&real_path, sd);
-            }
+            let _ = security_descriptor;
             let f = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -521,7 +498,7 @@ impl FileSystemContext for WinFspAdapter {
             let meta = f.metadata().ok();
             let modified = meta.as_ref().and_then(|m| m.modified().ok());
             let attrs = meta.as_ref().map(|m| m.file_attributes()).unwrap_or(0);
-            fill_file_info_from_meta(file_info.as_mut(), false, 0, modified, false, attrs);
+            fill_file_info_from_meta(file_info.as_mut(), &vpath, false, 0, modified, false, attrs);
             Ok(WinFspFileContext {
                 vpath,
                 real_path: Some(real_path.clone()),
@@ -547,40 +524,18 @@ impl FileSystemContext for WinFspAdapter {
 
     fn get_security(
         &self,
-        context: &Self::FileContext,
-        security_descriptor: Option<&mut [c_void]>,
+        _context: &Self::FileContext,
+        _security_descriptor: Option<&mut [c_void]>,
     ) -> winfsp::Result<u64> {
-        let Some(ref rp) = context.real_path else {
-            return Ok(0);
-        };
-        read_file_security(rp, security_descriptor)
+        Ok(0)
     }
 
-    fn set_security(
+    fn get_stream_info(
         &self,
-        context: &Self::FileContext,
-        security_information: u32,
-        modification_descriptor: ModificationDescriptor,
-    ) -> winfsp::Result<()> {
-        if self.vfs.volume().read_only {
-            return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
-        }
-        let sd_ptr = modification_descriptor.as_mut_ptr() as *mut c_void;
-        if context.is_dir {
-            let paths = self.vfs.existing_dir_paths(&context.vpath);
-            if paths.is_empty() {
-                if let Some(ref rp) = context.real_path {
-                    apply_file_security(rp, security_information, sd_ptr)?;
-                }
-            } else {
-                for p in paths {
-                    apply_file_security(&p, security_information, sd_ptr)?;
-                }
-            }
-        } else if let Some(ref rp) = context.real_path {
-            apply_file_security(rp, security_information, sd_ptr)?;
-        }
-        Ok(())
+        _context: &Self::FileContext,
+        _buffer: &mut [u8],
+    ) -> winfsp::Result<u32> {
+        Ok(0)
     }
 
     fn read(
@@ -632,7 +587,7 @@ impl FileSystemContext for WinFspAdapter {
         let write_pos = if write_to_eof { cur_len } else { offset };
         let to_write = if constrained_io {
             if write_pos >= cur_len {
-                fill_file_info_from_meta(file_info, false, cur_len, None, false, 0);
+                fill_file_info_from_meta(file_info, &context.vpath, false, cur_len, None, false, 0);
                 return Ok(0);
             }
             let max_len = (cur_len - write_pos) as usize;
@@ -646,6 +601,7 @@ impl FileSystemContext for WinFspAdapter {
         let meta = f.metadata().map_err(io_err_to_fsp)?;
         fill_file_info_from_meta(
             file_info,
+            &context.vpath,
             false,
             meta.len(),
             meta.modified().ok(),
@@ -711,6 +667,7 @@ impl FileSystemContext for WinFspAdapter {
                 let meta = f.metadata().map_err(io_err_to_fsp)?;
                 fill_file_info_from_meta(
                     file_info,
+                    &context.vpath,
                     false,
                     meta.len(),
                     meta.modified().ok(),
@@ -810,9 +767,10 @@ impl FileSystemContext for WinFspAdapter {
             // Emit "." and ".." for non-root directories
             let trimmed = context.vpath.trim_matches('/');
             if !trimmed.is_empty() {
-                for dot in [".", ".."] {
+                let parent_vp = trimmed.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                for (dot, vp) in [(".", trimmed), ("..", parent_vp)] {
                     dir_info.reset();
-                    fill_file_info_from_meta(dir_info.file_info_mut(), true, 0, None, ro, 0);
+                    fill_file_info_from_meta(dir_info.file_info_mut(), vp, true, 0, None, ro, 0);
                     if set_dir_info_name(&mut dir_info, dot).is_ok() {
                         let _ = dir_lock.write(&mut dir_info);
                     }
@@ -821,8 +779,14 @@ impl FileSystemContext for WinFspAdapter {
 
             for e in entries {
                 dir_info.reset();
+                let child_vp = if trimmed.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{trimmed}/{}", e.name)
+                };
                 fill_file_info_from_meta(
                     dir_info.file_info_mut(),
+                    &child_vp,
                     e.is_dir,
                     e.size_bytes,
                     e.modified,
@@ -890,7 +854,13 @@ impl FileSystemContext for WinFspAdapter {
                 }
             }
             if !context.is_dir {
-                let _ = self.vfs.remove_file(&context.vpath);
+                if split_ads_vpath(&context.vpath).1.is_some() {
+                    if let Some(ref rp) = context.real_path {
+                        let _ = fs::remove_file(rp);
+                    }
+                } else {
+                    let _ = self.vfs.remove_file(&context.vpath);
+                }
             } else {
                 // Remove the empty directory across ALL pool disks holding a copy
                 // (so deleting/emptying merged folders like `$RECYCLE.BIN` leaves no remnants).
@@ -921,7 +891,6 @@ pub struct WinFspMount {
 impl WinFspMount {
     /// Mounts `vfs` onto a Windows drive letter (e.g. `"Y:"` or `"Z:"`) or directory mount point.
     pub fn mount(vfs: Arc<PoolVfs>, mount_point: &str) -> io::Result<Self> {
-        enable_service_privileges();
         winfsp::winfsp_init_or_die();
 
         let now_ft = system_time_to_filetime(Some(SystemTime::now()));
@@ -939,7 +908,8 @@ impl WinFspMount {
             .volume_serial_number(vol_serial)
             .case_preserved_names(true)
             .unicode_on_disk(true)
-            .persistent_acls(true)
+            .persistent_acls(false)
+            .named_streams(true)
             .read_only_volume(vfs.volume().read_only)
             .file_info_timeout(1000);
 
@@ -1056,7 +1026,7 @@ mod tests {
             let mut di = DirInfo::<255>::new();
             for dot in [".", ".."] {
                 di.reset();
-                fill_file_info_from_meta(di.file_info_mut(), true, 0, None, false, 0);
+                fill_file_info_from_meta(di.file_info_mut(), dot, true, 0, None, false, 0);
                 set_dir_info_name(&mut di, dot).unwrap();
                 lock.write(&mut di).unwrap();
             }
@@ -1067,7 +1037,7 @@ mod tests {
                     format!("folder_{:04}", i)
                 };
                 di.reset();
-                fill_file_info_from_meta(di.file_info_mut(), i % 2 == 0, 12345, None, false, 0);
+                fill_file_info_from_meta(di.file_info_mut(), &name, i % 2 == 0, 12345, None, false, 0);
                 set_dir_info_name(&mut di, &name).unwrap();
                 lock.write(&mut di).unwrap();
             }
@@ -1106,29 +1076,19 @@ mod tests {
     }
 
     #[test]
-    fn winfsp_security_descriptor_and_hidden_system_attributes_roundtrip() {
+    fn winfsp_hidden_system_attributes_roundtrip() {
         use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("$RECYCLE.BIN");
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Setting HIDDEN | SYSTEM attributes sticks on NTFS
+        // Setting HIDDEN | SYSTEM attributes sticks on NTFS
         let hs = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
         set_win_attributes(&dir, hs, true);
         let attrs = fs::metadata(&dir).unwrap().file_attributes();
         assert_ne!(attrs & FILE_ATTRIBUTE_HIDDEN.0, 0, "HIDDEN attribute must persist");
         assert_ne!(attrs & FILE_ATTRIBUTE_SYSTEM.0, 0, "SYSTEM attribute must persist");
         assert_ne!(attrs & FILE_ATTRIBUTE_DIRECTORY.0, 0, "DIRECTORY attribute must persist");
-
-        // 2. Reading security descriptor reports non-zero size and fills a sufficiently sized buffer
-        let needed = read_file_security(&dir, None).unwrap();
-        assert!(needed > 0, "NTFS directory must return non-zero security descriptor size");
-        let mut raw = vec![0u8; needed as usize];
-        let sd_slice = unsafe {
-            std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut c_void, raw.len())
-        };
-        let written = read_file_security(&dir, Some(sd_slice)).unwrap();
-        assert_eq!(written, needed);
     }
 }

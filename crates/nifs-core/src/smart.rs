@@ -91,6 +91,52 @@ pub fn poll_smartctl_if_awake(device: &str) -> Result<Option<SmartReport>> {
     poll_smartctl_inner(device, true)
 }
 
+/// Puts an awake HDD into standby/sleep mode using `smartctl -n standby -s standby,now <device>`.
+/// Returns `Ok(true)` if the drive was awake and sent to standby, or `Ok(false)` if it was already
+/// in standby (exit code 2). Never wakes an already-sleeping drive.
+pub fn put_disk_to_standby(device: &str) -> Result<bool> {
+    let bin = find_smartctl_binary();
+    let dev_arg = normalize_smartctl_device(device);
+    let output = Command::new(bin)
+        .args(["-n", "standby", "-s", "standby,now", &dev_arg])
+        .output()
+        .map_err(|e| {
+            NifsError::Disk(format!(
+                "failed to invoke {bin} standby for '{dev_arg}': {e}"
+            ))
+        })?;
+    if output.status.code() == Some(2) {
+        return Ok(false);
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(NifsError::Disk(format!(
+            "smartctl standby failed for '{dev_arg}' (code {:?}): {} {}",
+            output.status.code(),
+            stderr.trim(),
+            stdout.trim()
+        )));
+    }
+    Ok(true)
+}
+
+/// Checks whether a drive is currently in STANDBY/SLEEP mode using `smartctl -n standby -i <device>`
+/// without waking it. Returns `Ok(true)` if the drive is sleeping, `Ok(false)` if awake.
+pub fn is_disk_in_standby(device: &str) -> Result<bool> {
+    let bin = find_smartctl_binary();
+    let dev_arg = normalize_smartctl_device(device);
+    let output = Command::new(bin)
+        .args(["-n", "standby", "-i", &dev_arg])
+        .output()
+        .map_err(|e| {
+            NifsError::Disk(format!(
+                "failed to check standby for '{dev_arg}': {e}"
+            ))
+        })?;
+    Ok(output.status.code() == Some(2))
+}
+
 fn poll_smartctl_inner(device: &str, nocheck_standby: bool) -> Result<Option<SmartReport>> {
     let bin = find_smartctl_binary();
     let dev_arg = normalize_smartctl_device(device);

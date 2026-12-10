@@ -400,16 +400,14 @@ impl PoolVfs {
                 .next()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no readable disks"))?;
             let root_p = self.volume_root_on_disk(first);
-            let root_attrs = fs::metadata(&root_p)
-                .map(|m| os_file_attributes(&m))
-                .unwrap_or(0);
             return Ok(VfsStat {
                 is_dir: true,
                 size_bytes: 0,
                 modified: None,
                 disk_id: first.disk_id,
                 real_path: root_p,
-                file_attributes: root_attrs,
+                // Never inherit HIDDEN|SYSTEM from DrivePool's `PoolPart.*` folder onto `Z:\`!
+                file_attributes: 0,
             });
         }
         let rel = rel_opt.unwrap();

@@ -1,6 +1,6 @@
 ﻿# NIFS (NIFS Isn't a File System) — Architecture Overview
 
-> **Version:** v0.1  
+> **Version:** v0.2  
 > **Target Platforms:** Windows 10/11+, Linux (FUSE3)  
 > **Primary Language:** Rust  
 
