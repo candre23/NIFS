@@ -807,9 +807,25 @@ impl PoolVfs {
         Ok(())
     }
 
-    /// Renames a file or directory. Files stay on their EXACT SAME physical disk
-    /// (instant O(1) native rename — zero bytes copied, zero parity invalidation!).
+    /// Renames a file or directory (allowing replacement/merge). Files stay on their EXACT SAME
+    /// physical disk (instant O(1) native rename — zero bytes copied, zero parity invalidation!).
     pub fn rename(&self, from_vpath: &str, to_vpath: &str) -> io::Result<()> {
+        self.rename_with_replace(from_vpath, to_vpath, true)
+    }
+
+    /// Renames a file or directory, honoring `replace_if_exists`:
+    /// - When `replace_if_exists == false` and the destination already exists on ANY pool disk
+    ///   (and this is not a case-only rename of the same path), returns `ErrorKind::AlreadyExists`
+    ///   BEFORE touching any disk so Windows Explorer triggers its native Merge Folder and
+    ///   Replace/Skip duplicate-file dialogs instead of half-moving or silently overwriting.
+    /// - When `replace_if_exists == true`, merges directories in-place on each disk via O(1)
+    ///   same-disk renames.
+    pub fn rename_with_replace(
+        &self,
+        from_vpath: &str,
+        to_vpath: &str,
+        replace_if_exists: bool,
+    ) -> io::Result<()> {
         self.check_writable()?;
         let Some(from_rel) = self.resolve_vpath_rel(from_vpath)? else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot rename root"));
@@ -819,6 +835,20 @@ impl PoolVfs {
         };
         if from_rel.is_empty() || to_rel.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot rename root"));
+        }
+
+        // Pre-check destination collision across ALL pool disks before mutating anything
+        // (skip for case-only renames like "show" -> "Show").
+        if !replace_if_exists && !from_rel.eq_ignore_ascii_case(&to_rel) {
+            for disk in self.readable_disks() {
+                let dst = self.volume_root_on_disk(disk).join(&to_rel);
+                if dst.exists() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("destination already exists: {to_vpath}"),
+                    ));
+                }
+            }
         }
 
         let mut renamed_any = false;
@@ -831,14 +861,25 @@ impl PoolVfs {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::rename(&src, &dst)?;
-            self.journal.record(
-                disk.disk_id,
-                self.full_rel_path(&to_rel),
-                DirtyOp::Rename {
-                    from: self.full_rel_path(&from_rel),
-                },
-            );
+            if src.is_dir() && dst.is_dir() {
+                merge_dir_same_disk(
+                    &src,
+                    &dst,
+                    disk.disk_id,
+                    &self.full_rel_path(&from_rel),
+                    &self.full_rel_path(&to_rel),
+                    &self.journal,
+                )?;
+            } else {
+                fs::rename(&src, &dst)?;
+                self.journal.record(
+                    disk.disk_id,
+                    self.full_rel_path(&to_rel),
+                    DirtyOp::Rename {
+                        from: self.full_rel_path(&from_rel),
+                    },
+                );
+            }
             renamed_any = true;
         }
 
@@ -873,6 +914,50 @@ impl PoolVfs {
             format!("{}/{}", self.volume.subdir_prefix.trim_end_matches('/'), rel)
         }
     }
+}
+
+/// Recursively merges directory `src` into existing directory `dst` on the SAME physical disk
+/// using O(1) native `fs::rename` per child (zero bytes copied, zero parity invalidation),
+/// then removes the now-empty `src` directory.
+fn merge_dir_same_disk(
+    src: &Path,
+    dst: &Path,
+    disk_id: i64,
+    from_rel_base: &str,
+    to_rel_base: &str,
+    journal: &DirtyJournal,
+) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let child_src = entry.path();
+        let child_dst = dst.join(&name);
+        let child_from_rel = format!("{}/{}", from_rel_base.trim_end_matches('/'), name_str);
+        let child_to_rel = format!("{}/{}", to_rel_base.trim_end_matches('/'), name_str);
+
+        if child_src.is_dir() && child_dst.is_dir() {
+            merge_dir_same_disk(
+                &child_src,
+                &child_dst,
+                disk_id,
+                &child_from_rel,
+                &child_to_rel,
+                journal,
+            )?;
+        } else {
+            fs::rename(&child_src, &child_dst)?;
+            journal.record(
+                disk_id,
+                child_to_rel,
+                DirtyOp::Rename {
+                    from: child_from_rel,
+                },
+            );
+        }
+    }
+    fs::remove_dir(src)?;
+    Ok(())
 }
 
 fn sum_dir_bytes(dir: &Path, excludes: &[String], total: &mut u64) -> io::Result<()> {

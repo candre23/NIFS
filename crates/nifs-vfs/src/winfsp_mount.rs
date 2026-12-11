@@ -13,10 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    FILETIME, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY,
-    STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_UNSUCCESSFUL,
+    FILETIME, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DEVICE_NOT_READY,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SHARING_VIOLATION, STATUS_UNSUCCESSFUL,
 };
 use windows::Win32::Storage::FileSystem::{
     SetFileAttributesW, SetFileTime, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -70,11 +70,19 @@ fn system_time_to_filetime(t: Option<SystemTime>) -> u64 {
 }
 
 fn io_err_to_fsp(err: io::Error) -> winfsp::FspError {
-    let status: NTSTATUS = match err.kind() {
-        io::ErrorKind::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
-        io::ErrorKind::PermissionDenied => STATUS_ACCESS_DENIED,
-        io::ErrorKind::AlreadyExists => STATUS_OBJECT_NAME_COLLISION,
-        _ => STATUS_UNSUCCESSFUL,
+    let status: NTSTATUS = match err.raw_os_error() {
+        Some(2 | 3) => STATUS_OBJECT_NAME_NOT_FOUND,
+        Some(5) => STATUS_ACCESS_DENIED,
+        Some(21) => STATUS_DEVICE_NOT_READY,
+        Some(32 | 33) => STATUS_SHARING_VIOLATION,
+        Some(80 | 183) => STATUS_OBJECT_NAME_COLLISION,
+        Some(145) => STATUS_DIRECTORY_NOT_EMPTY,
+        _ => match err.kind() {
+            io::ErrorKind::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
+            io::ErrorKind::PermissionDenied => STATUS_ACCESS_DENIED,
+            io::ErrorKind::AlreadyExists => STATUS_OBJECT_NAME_COLLISION,
+            _ => STATUS_UNSUCCESSFUL,
+        },
     };
     status.into()
 }
@@ -807,7 +815,7 @@ impl FileSystemContext for WinFspAdapter {
         context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
-        _replace_if_exists: bool,
+        replace_if_exists: bool,
     ) -> winfsp::Result<()> {
         if self.vfs.volume().read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
@@ -821,7 +829,9 @@ impl FileSystemContext for WinFspAdapter {
         }
         let from = u16_to_vpath(file_name);
         let to = u16_to_vpath(new_file_name);
-        self.vfs.rename(&from, &to).map_err(io_err_to_fsp)
+        self.vfs
+            .rename_with_replace(&from, &to, replace_if_exists)
+            .map_err(io_err_to_fsp)
     }
 
     fn set_delete(
