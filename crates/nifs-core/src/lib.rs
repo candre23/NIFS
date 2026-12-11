@@ -21,8 +21,8 @@ pub use config::{
     PARITY_EXT,
 };
 pub use db::{
-    AlertRecord, ChunkKind, ChunkRecord, DiskHealthRecord, DiskRecord, DiskState, EventLogRecord,
-    FileState, MetadataDb, StripeState, VolumeRecord,
+    AlertRecord, ChunkKind, ChunkRecord, DiskHealthAckRecord, DiskHealthRecord, DiskRecord,
+    DiskState, EventLogRecord, FileState, MetadataDb, StripeState, VolumeRecord,
 };
 pub use error::{Result, NifsError};
 pub use pool::{

@@ -107,6 +107,17 @@ pub struct PoolSummary {
 }
 
 #[derive(Debug, Serialize)]
+pub struct DiskHealthAckView {
+    pub ack_id: i64,
+    pub acked_at: i64,
+    pub reason: String,
+    pub reallocated_sectors: u64,
+    pub pending_sectors: u64,
+    pub offline_uncorrectable: u64,
+    pub surface_bad_sectors: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DiskView {
     pub disk_id: i64,
     pub name: String,
@@ -139,6 +150,9 @@ pub struct DiskView {
     pub total_stripes_on_disk: usize,
     pub scrub_pct_30d: f64,
     pub idle_secs: u64,
+    pub health_warnings: Vec<String>,
+    pub health_acknowledged: bool,
+    pub health_ack_history: Vec<DiskHealthAckView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -570,6 +584,49 @@ fn cached_duplicate_counts(db_path: &Path) -> (usize, u64) {
     current
 }
 
+/// Builds human-readable health warning explanations from SMART + surface-scan counters.
+fn compute_disk_health_warnings(
+    smart_health: &str,
+    reallocated: u64,
+    pending: u64,
+    offline_unc: u64,
+    surface_bad: u64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if smart_health == "CRITICAL" {
+        warnings.push("SMART overall health check reported CRITICAL / FAILING".to_string());
+    }
+    if surface_bad > 0 {
+        warnings.push(format!(
+            "Surface scan detected {} unreadable/bad sector{}",
+            surface_bad,
+            if surface_bad == 1 { "" } else { "s" }
+        ));
+    }
+    if reallocated > 0 {
+        warnings.push(format!(
+            "SMART Reallocated Sector Count: {}",
+            reallocated
+        ));
+    }
+    if pending > 0 {
+        warnings.push(format!(
+            "SMART Current Pending Sector Count: {}",
+            pending
+        ));
+    }
+    if offline_unc > 0 {
+        warnings.push(format!(
+            "SMART Offline Uncorrectable Sectors: {}",
+            offline_unc
+        ));
+    }
+    if warnings.is_empty() && smart_health == "WARNING" {
+        warnings.push("SMART reported WARNING status".to_string());
+    }
+    warnings
+}
+
 pub fn build_state(
     db_path: &Path,
     mounts: &MountManager,
@@ -622,6 +679,10 @@ pub fn build_state(
         .db()
         .list_all_disk_health()
         .map_err(|e| e.to_string())?;
+    let acks_by_disk = pool
+        .db()
+        .list_all_disk_health_acks()
+        .unwrap_or_default();
     let unack_alerts = pool.db().list_alerts(true).unwrap_or_default();
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -780,6 +841,54 @@ pub fn build_state(
         };
         let idle_secs = mounts.disk_idle_secs(d.disk_id);
 
+        let smart_health = health
+            .as_ref()
+            .map(|h| h.smart_health.clone())
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+        let reallocated_sectors = health.as_ref().map(|h| h.reallocated_sectors).unwrap_or(0);
+        let pending_sectors = health.as_ref().map(|h| h.pending_sectors).unwrap_or(0);
+        let offline_uncorrectable = health.as_ref().map(|h| h.offline_uncorrectable).unwrap_or(0);
+        let surface_bad_sectors = health.as_ref().map(|h| h.surface_bad_sectors).unwrap_or(0);
+        let health_warnings = compute_disk_health_warnings(
+            &smart_health,
+            reallocated_sectors,
+            pending_sectors,
+            offline_uncorrectable,
+            surface_bad_sectors,
+        );
+        let raw_acks = acks_by_disk
+            .get(&d.disk_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        // Acknowledged only if warnings exist, at least one ack exists, none of the four
+        // health counters have worsened since the most recent ack, and no newly-critical SMART
+        // overall failure appeared after the last ack.
+        let health_acknowledged = if health_warnings.is_empty() {
+            false
+        } else if let Some(latest) = raw_acks.first() {
+            let counters_ok = reallocated_sectors <= latest.reallocated_sectors
+                && pending_sectors <= latest.pending_sectors
+                && offline_uncorrectable <= latest.offline_uncorrectable
+                && surface_bad_sectors <= latest.surface_bad_sectors;
+            let smart_crit_ok = smart_health != "CRITICAL"
+                || latest.reason.contains("SMART overall health");
+            counters_ok && smart_crit_ok
+        } else {
+            false
+        };
+        let health_ack_history: Vec<DiskHealthAckView> = raw_acks
+            .iter()
+            .map(|a| DiskHealthAckView {
+                ack_id: a.ack_id,
+                acked_at: a.acked_at,
+                reason: a.reason.clone(),
+                reallocated_sectors: a.reallocated_sectors,
+                pending_sectors: a.pending_sectors,
+                offline_uncorrectable: a.offline_uncorrectable,
+                surface_bad_sectors: a.surface_bad_sectors,
+            })
+            .collect();
+
         disk_views.push(DiskView {
             disk_id: d.disk_id,
             name: d.name.clone(),
@@ -799,20 +908,17 @@ pub fn build_state(
             unsynced_files,
             unsynced_bytes,
             device_path: health.as_ref().and_then(|h| h.device_path.clone()),
-            smart_health: health
-                .as_ref()
-                .map(|h| h.smart_health.clone())
-                .unwrap_or_else(|| "UNKNOWN".to_string()),
+            smart_health,
             temperature_c: health
                 .as_ref()
                 .and_then(|h| h.device_path.as_deref())
                 .and_then(crate::system::get_live_disk_temp)
                 .or_else(|| health.as_ref().and_then(|h| h.temperature_c)),
             power_on_hours: health.as_ref().and_then(|h| h.power_on_hours),
-            reallocated_sectors: health.as_ref().map(|h| h.reallocated_sectors).unwrap_or(0),
-            pending_sectors: health.as_ref().map(|h| h.pending_sectors).unwrap_or(0),
-            offline_uncorrectable: health.as_ref().map(|h| h.offline_uncorrectable).unwrap_or(0),
-            surface_bad_sectors: health.as_ref().map(|h| h.surface_bad_sectors).unwrap_or(0),
+            reallocated_sectors,
+            pending_sectors,
+            offline_uncorrectable,
+            surface_bad_sectors,
             last_surface_scan_at: health.as_ref().and_then(|h| h.last_surface_scan_at),
             surface_scan_progress_bytes: health
                 .as_ref()
@@ -822,6 +928,9 @@ pub fn build_state(
             total_stripes_on_disk,
             scrub_pct_30d,
             idle_secs,
+            health_warnings,
+            health_acknowledged,
+            health_ack_history,
         });
     }
 
@@ -1143,6 +1252,60 @@ pub fn handle_post(
                 "Mapped '{}' -> '{}'",
                 req.disk_name, req.device_path
             ))
+        }
+        "/api/disks/health-ack" => {
+            let req: DrainDiskReq = serde_json::from_str(body).map_err(|e| e.to_string())?;
+            let pool = NifsPool::open(db_path).map_err(|e| e.to_string())?;
+            let disk = pool
+                .db()
+                .get_disk_by_name(&req.disk_name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("disk '{}' not found", req.disk_name))?;
+            let health = pool
+                .db()
+                .get_disk_health(disk.disk_id)
+                .map_err(|e| e.to_string())?;
+            let smart_health = health
+                .as_ref()
+                .map(|h| h.smart_health.as_str())
+                .unwrap_or("UNKNOWN");
+            let reallocated = health.as_ref().map(|h| h.reallocated_sectors).unwrap_or(0);
+            let pending = health.as_ref().map(|h| h.pending_sectors).unwrap_or(0);
+            let offline_unc = health.as_ref().map(|h| h.offline_uncorrectable).unwrap_or(0);
+            let surface_bad = health.as_ref().map(|h| h.surface_bad_sectors).unwrap_or(0);
+            let warnings = compute_disk_health_warnings(
+                smart_health,
+                reallocated,
+                pending,
+                offline_unc,
+                surface_bad,
+            );
+            let reason = if warnings.is_empty() {
+                "Manual acknowledgement (no active warnings)".to_string()
+            } else {
+                warnings.join("; ")
+            };
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_secs() as i64)
+                .unwrap_or(0);
+            pool.db()
+                .add_disk_health_ack(
+                    disk.disk_id,
+                    now_ts,
+                    &reason,
+                    reallocated,
+                    pending,
+                    offline_unc,
+                    surface_bad,
+                )
+                .map_err(|e| e.to_string())?;
+            let msg = format!(
+                "Acknowledged health warning(s) on '{}': {} (baseline r:{} p:{} o:{} b:{} — will re-alert if any counter increases).",
+                disk.name, reason, reallocated, pending, offline_unc, surface_bad
+            );
+            pool.log_event("INFO", "HEALTH", &msg);
+            Ok(msg)
         }
         "/api/disks/recover" => {
             let req: RecoverDiskReq = serde_json::from_str(body).map_err(|e| e.to_string())?;

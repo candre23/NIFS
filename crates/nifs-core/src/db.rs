@@ -205,6 +205,18 @@ pub struct DiskHealthRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct DiskHealthAckRecord {
+    pub ack_id: i64,
+    pub disk_id: i64,
+    pub acked_at: i64,
+    pub reason: String,
+    pub reallocated_sectors: u64,
+    pub pending_sectors: u64,
+    pub offline_uncorrectable: u64,
+    pub surface_bad_sectors: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct AlertRecord {
     pub alert_id: i64,
     pub disk_id: Option<i64>,
@@ -259,6 +271,13 @@ impl MetadataDb {
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let has_health_acks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='disk_health_acks'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let (has_poh_col, has_scan_prog_col): (bool, bool) = if has_event_logs > 0 {
             let mut stmt = conn.prepare("PRAGMA table_info(disk_health)")?;
             let cols: Vec<String> = stmt
@@ -274,7 +293,12 @@ impl MetadataDb {
         };
 
         let db = Self { conn };
-        if has_event_logs == 0 || has_dirty_ranges == 0 || !has_poh_col || !has_scan_prog_col {
+        if has_event_logs == 0
+            || has_dirty_ranges == 0
+            || has_health_acks == 0
+            || !has_poh_col
+            || !has_scan_prog_col
+        {
             db.conn.pragma_update(None, "journal_mode", "WAL")?;
             db.conn.pragma_update(None, "synchronous", "NORMAL")?;
             db.init_schema()?;
@@ -395,6 +419,17 @@ impl MetadataDb {
                 last_surface_scan_at        INTEGER,
                 surface_bad_sectors         INTEGER NOT NULL DEFAULT 0,
                 surface_scan_progress_bytes INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS disk_health_acks (
+                ack_id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                disk_id               INTEGER NOT NULL REFERENCES disks(disk_id) ON DELETE CASCADE,
+                acked_at              INTEGER NOT NULL,
+                reason                TEXT NOT NULL,
+                reallocated_sectors   INTEGER NOT NULL DEFAULT 0,
+                pending_sectors       INTEGER NOT NULL DEFAULT 0,
+                offline_uncorrectable INTEGER NOT NULL DEFAULT 0,
+                surface_bad_sectors   INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS alerts (
@@ -1613,6 +1648,67 @@ impl MetadataDb {
             params![disk_id, bad_sectors as i64, progress_bytes as i64],
         )?;
         Ok(())
+    }
+
+    /// Records a user acknowledgement / ignore baseline for a disk's current health warnings.
+    /// Any future worsening above these counters automatically re-triggers the warning badge.
+    pub fn add_disk_health_ack(
+        &self,
+        disk_id: i64,
+        acked_at: i64,
+        reason: &str,
+        reallocated: u64,
+        pending: u64,
+        offline_unc: u64,
+        surface_bad: u64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO disk_health_acks (
+                disk_id, acked_at, reason, reallocated_sectors, pending_sectors,
+                offline_uncorrectable, surface_bad_sectors
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                disk_id,
+                acked_at,
+                reason,
+                reallocated as i64,
+                pending as i64,
+                offline_unc as i64,
+                surface_bad as i64,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Returns all acknowledgement history rows for all disks (newest first per disk).
+    pub fn list_all_disk_health_acks(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, Vec<DiskHealthAckRecord>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ack_id, disk_id, acked_at, reason, reallocated_sectors,
+                    pending_sectors, offline_uncorrectable, surface_bad_sectors
+             FROM disk_health_acks
+             ORDER BY acked_at DESC, ack_id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DiskHealthAckRecord {
+                ack_id: r.get(0)?,
+                disk_id: r.get(1)?,
+                acked_at: r.get(2)?,
+                reason: r.get(3)?,
+                reallocated_sectors: r.get::<_, i64>(4)? as u64,
+                pending_sectors: r.get::<_, i64>(5)? as u64,
+                offline_uncorrectable: r.get::<_, i64>(6)? as u64,
+                surface_bad_sectors: r.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        let mut map: std::collections::HashMap<i64, Vec<DiskHealthAckRecord>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let rec = row?;
+            map.entry(rec.disk_id).or_default().push(rec);
+        }
+        Ok(map)
     }
 
     pub fn add_alert(&self, disk_id: Option<i64>, severity: &str, message: &str, ts: i64) -> Result<i64> {

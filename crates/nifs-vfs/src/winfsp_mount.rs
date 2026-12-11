@@ -927,6 +927,12 @@ impl WinFspMount {
         host.start()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("WinFsp dispatcher start failed: {e}")))?;
 
+        // On Windows boot, LanmanServer (SMB Server) frequently starts BEFORE the NIFS service
+        // finishes mounting drive letters (e.g. Z:), causing saved SMB shares pointing into Z:\
+        // to remain inactive until LanmanServer is restarted. Check asynchronously and restore
+        // any missing saved shares on this mount point without disturbing already-live shares.
+        spawn_smb_share_recovery(mp_clean.to_string());
+
         Ok(Self { host })
     }
 
@@ -934,6 +940,86 @@ impl WinFspMount {
         self.host.unmount();
         self.host.stop();
     }
+}
+
+/// Checks Windows's saved SMB shares registry (`LanmanServer\Shares`) for any share whose path
+/// lives under `mount_point`. If one or more such shares are missing from active `Get-SmbShare`
+/// (which happens on reboot when `LanmanServer` starts before NIFS mounts the drive letter),
+/// restarts `LanmanServer` once so Windows automatically re-publishes all saved shares with
+/// their original permissions.
+fn spawn_smb_share_recovery(mount_point: String) {
+    let mp = mount_point.trim().trim_end_matches('\\').to_string();
+    if mp.is_empty() {
+        return;
+    }
+    let prefix = format!("{mp}\\").replace('\'', "''");
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // Brief settle delay so WinFsp's drive letter is fully visible to LanmanServer
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+
+        let ps_script = format!(
+            r#"
+$prefix = '{prefix}'
+$regKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares'
+if (-not (Test-Path $regKey)) {{ exit 0 }}
+$props = Get-ItemProperty -Path $regKey -ErrorAction SilentlyContinue
+if (-not $props) {{ exit 0 }}
+$saved = @()
+foreach ($p in $props.PSObject.Properties) {{
+    if ($p.Name -like 'PS*') {{ continue }}
+    foreach ($ln in @($p.Value)) {{
+        if ($ln -is [string] -and $ln.StartsWith('Path=', [System.StringComparison]::OrdinalIgnoreCase)) {{
+            $sp = $ln.Substring(5).TrimEnd('\') + '\'
+            if ($sp.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {{
+                $saved += $p.Name
+            }}
+        }}
+    }}
+}}
+if ($saved.Count -eq 0) {{ exit 0 }}
+$active = @()
+try {{ $active = @(Get-SmbShare -ErrorAction Stop | Select-Object -ExpandProperty Name) }} catch {{}}
+$missing = @($saved | Where-Object {{ $active -notcontains $_ }})
+if ($missing.Count -gt 0) {{
+    Restart-Service LanmanServer -Force -ErrorAction Stop
+    Write-Output ('RESTORED:' + ($missing -join ','))
+}}
+"#
+        );
+
+        for attempt in 0..3 {
+            let out = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &ps_script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    if let Some(rest) = stdout.trim().strip_prefix("RESTORED:") {
+                        eprintln!(
+                            "[nifs] Restored Windows SMB share(s) on '{mp}' after mount: {rest}"
+                        );
+                    }
+                    break;
+                }
+                _ => {
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    }
+                }
+            }
+        }
+    });
 }
 
 impl Drop for WinFspMount {

@@ -152,71 +152,88 @@ fn walk_disk_files(
         return Ok(Vec::new());
     }
 
-    let walker = WalkDir::new(&data_root).into_iter().filter_entry(|entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        let name = entry.file_name().to_string_lossy();
-        !is_excluded(&name, excludes)
-    });
+    for walk_attempt in 0..2 {
+        let walker = WalkDir::new(&data_root).into_iter().filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !is_excluded(&name, excludes)
+        });
 
-    let mut out = Vec::new();
-    let mut counter = 0usize;
-    for entry in walker {
-        counter += 1;
-        if counter % 500 == 0
-            && cancel.map_or(false, |c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            break;
-        }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                if let Some(io_e) = err.io_error() {
-                    let code = io_e.raw_os_error().unwrap_or(0);
-                    if matches!(code, 5 | 19 | 21 | 23 | 31 | 1117 | 1167) {
-                        let p = err
-                            .path()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| data_root.display().to_string());
-                        return Err(crate::error::NifsError::Disk(format!(
-                            "Disk '{}' ({}) failed during directory scan on '{}': {}",
-                            disk.name,
-                            disk.mount_path.display(),
-                            p,
-                            io_e
-                        )));
+        let mut out = Vec::new();
+        let mut counter = 0usize;
+        let mut transient_not_ready = false;
+        for entry in walker {
+            counter += 1;
+            if counter % 500 == 0
+                && cancel.map_or(false, |c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                break;
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    if let Some(io_e) = err.io_error() {
+                        let code = io_e.raw_os_error().unwrap_or(0);
+                        // Transient ERROR_NOT_READY (21) can happen if a drive is still finishing
+                        // spin-up from standby; wait briefly and retry the walk once before failing.
+                        if code == 21 && walk_attempt == 0 {
+                            eprintln!(
+                                "[nifs] Disk '{}' returned ERROR_NOT_READY during directory scan — waiting 5s for spin-up and retrying...",
+                                disk.name
+                            );
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            transient_not_ready = true;
+                            break;
+                        }
+                        if matches!(code, 5 | 19 | 21 | 23 | 31 | 1117 | 1167) {
+                            let p = err
+                                .path()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| data_root.display().to_string());
+                            return Err(crate::error::NifsError::Disk(format!(
+                                "Disk '{}' ({}) failed during directory scan on '{}': {}",
+                                disk.name,
+                                disk.mount_path.display(),
+                                p,
+                                io_e
+                            )));
+                        }
                     }
+                    continue;
                 }
+            };
+            if !entry.file_type().is_file() {
                 continue;
             }
-        };
-        if !entry.file_type().is_file() {
-            continue;
+            let rel = match entry.path().strip_prefix(&data_root) {
+                Ok(p) => normalize_rel_path(p),
+                Err(_) => continue,
+            };
+            let meta = entry.metadata().map_err(|e| {
+                crate::error::NifsError::Disk(format!(
+                    "Disk '{}' ({}) failed reading metadata for '{}': {}",
+                    disk.name,
+                    disk.mount_path.display(),
+                    entry.path().display(),
+                    e
+                ))
+            })?;
+            let size = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            out.push((rel, size, mtime_ns));
         }
-        let rel = match entry.path().strip_prefix(&data_root) {
-            Ok(p) => normalize_rel_path(p),
-            Err(_) => continue,
-        };
-        let meta = entry.metadata().map_err(|e| {
-            crate::error::NifsError::Disk(format!(
-                "Disk '{}' ({}) failed reading metadata for '{}': {}",
-                disk.name,
-                disk.mount_path.display(),
-                entry.path().display(),
-                e
-            ))
-        })?;
-        let size = meta.len();
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        out.push((rel, size, mtime_ns));
+        if !transient_not_ready {
+            return Ok(out);
+        }
     }
-    Ok(out)
+    Ok(Vec::new())
 }
 
 fn apply_walked_files_to_db(

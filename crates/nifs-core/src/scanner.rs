@@ -233,7 +233,9 @@ where
     let mut outcome = SurfaceScanOutcome::Completed;
 
     let mut save_ckpt = |bytes: u64, bad: u64| {
-        let _ = db.update_surface_scan_progress(disk.disk_id, bytes, bad);
+        // Avoid leaving noisy 0.0% "In Progress" checkpoints if a disk yielded seconds after starting
+        let persisted = if bytes < 16 * 1024 * 1024 { 0 } else { bytes };
+        let _ = db.update_surface_scan_progress(disk.disk_id, persisted, bad);
     };
 
     let mode = if let Some(dev) = raw_device_path {
@@ -293,11 +295,38 @@ where
                         }
                         on_progress(bytes_read, unreadable_blocks, false);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        // Windows raw PhysicalDrive reads require sector-aligned lengths; if the
+                        // remaining tail of the disk is < 1 MiB (e.g. 3 TB = 2794.52 GiB), a 1 MiB
+                        // read at EOF returns ERROR_INVALID_PARAMETER (87) / ERROR_SECTOR_NOT_FOUND (27)
+                        // / ERROR_HANDLE_EOF (38) instead of Ok(0). Step down to 4 KiB sector reads
+                        // at the tail so we never flag the end of a healthy disk as a bad sector!
+                        let near_eof = disk.capacity_bytes > 0
+                            && bytes_read.saturating_add(BUF_SIZE as u64) >= disk.capacity_bytes;
+                        let is_eof_err = matches!(e.raw_os_error(), Some(27 | 38 | 87));
+                        if near_eof || is_eof_err {
+                            let mut small = [0u8; 4096];
+                            let _ = f.seek(SeekFrom::Start(bytes_read));
+                            loop {
+                                match f.read(&mut small) {
+                                    Ok(0) => break,
+                                    Ok(n) => bytes_read += n as u64,
+                                    Err(_) => break,
+                                }
+                            }
+                            on_progress(bytes_read, unreadable_blocks, false);
+                            break;
+                        }
+                        // Genuine unreadable sector mid-disk: record it, skip past this 1 MiB
+                        // block, and continue scanning the rest of the platter!
                         unreadable_blocks += 1;
+                        bytes_read = bytes_read.saturating_add(BUF_SIZE as u64);
                         save_ckpt(bytes_read, unreadable_blocks);
+                        last_checkpoint = bytes_read;
                         on_progress(bytes_read, unreadable_blocks, false);
-                        break;
+                        if f.seek(SeekFrom::Start(bytes_read)).is_err() {
+                            break;
+                        }
                     }
                 }
             }

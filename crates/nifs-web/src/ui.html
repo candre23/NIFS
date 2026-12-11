@@ -785,9 +785,23 @@
   </div>
 </div>
 
+<div id="health-warn-modal-bg" class="modal-backdrop hidden" onclick="if(event.target===this) closeHealthWarnModal()">
+  <div class="modal" style="max-width:640px;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h2 id="hw-title" style="margin:0; font-size:17px;">Disk Health Warnings</h2>
+      <button class="sm" onclick="closeHealthWarnModal()">Close</button>
+    </div>
+    <div id="hw-body" style="margin-top:12px;"></div>
+  </div>
+</div>
+
 <script>
 let currentTab = 'overview';
 let lastState = null;
+
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 function fmtBytes(b) {
   if (!b) return '0 B';
@@ -1204,6 +1218,116 @@ async function openDiskDetails(name) {
 
 function closeDiskModal() {
   document.getElementById('disk-modal-bg').classList.add('hidden');
+}
+
+function openHealthWarnModal(diskName) {
+  const st = lastState;
+  if (!st || !st.disks) return;
+  const d = st.disks.find(x => x.name === diskName);
+  if (!d) return;
+  const safeName = d.name.replace(/'/g, "\\'");
+  document.getElementById('hw-title').textContent = `Health Status & History — ${d.name}`;
+  const warnings = d.health_warnings || [];
+  const history = d.health_ack_history || [];
+  const latestAck = history.length > 0 ? history[0] : null;
+
+  // Detect any deterioration since the most recent acknowledgement
+  const deltas = [];
+  if (latestAck && !d.health_acknowledged && warnings.length > 0) {
+    if (d.surface_bad_sectors > latestAck.surface_bad_sectors)
+      deltas.push(`Surface Bad Sectors: ${latestAck.surface_bad_sectors} &rarr; ${d.surface_bad_sectors} (+${d.surface_bad_sectors - latestAck.surface_bad_sectors})`);
+    if (d.reallocated_sectors > latestAck.reallocated_sectors)
+      deltas.push(`Reallocated Sectors: ${latestAck.reallocated_sectors} &rarr; ${d.reallocated_sectors} (+${d.reallocated_sectors - latestAck.reallocated_sectors})`);
+    if (d.pending_sectors > latestAck.pending_sectors)
+      deltas.push(`Pending Sectors: ${latestAck.pending_sectors} &rarr; ${d.pending_sectors} (+${d.pending_sectors - latestAck.pending_sectors})`);
+    if (d.offline_uncorrectable > latestAck.offline_uncorrectable)
+      deltas.push(`Offline Uncorrectable: ${latestAck.offline_uncorrectable} &rarr; ${d.offline_uncorrectable} (+${d.offline_uncorrectable - latestAck.offline_uncorrectable})`);
+  }
+
+  let html = `
+    <div class="kv-grid" style="margin-bottom:12px;">
+      <div class="kv-k">SMART Status</div><div class="kv-v">${healthBadge(d.smart_health)}</div>
+      <div class="kv-k">Surface Bad Sectors</div><div class="kv-v mono" style="color:${d.surface_bad_sectors > 0 ? 'var(--crit)' : 'var(--ok)'}; font-weight:600;">${d.surface_bad_sectors}</div>
+      <div class="kv-k">Reallocated Sectors</div><div class="kv-v mono" style="color:${d.reallocated_sectors > 0 ? 'var(--warn)' : 'var(--ok)'}; font-weight:600;">${d.reallocated_sectors}</div>
+      <div class="kv-k">Pending Sectors</div><div class="kv-v mono" style="color:${d.pending_sectors > 0 ? 'var(--crit)' : 'var(--ok)'}; font-weight:600;">${d.pending_sectors}</div>
+      <div class="kv-k">Offline Uncorrectable</div><div class="kv-v mono" style="color:${d.offline_uncorrectable > 0 ? 'var(--crit)' : 'var(--ok)'}; font-weight:600;">${d.offline_uncorrectable}</div>
+      <div class="kv-k">Last Surface Scan</div><div class="kv-v">${fmtDaysAgo(d.last_surface_scan_at)}</div>
+    </div>
+  `;
+
+  if (deltas.length > 0) {
+    html += `
+      <div style="background:rgba(248,81,73,0.14); border:1px solid var(--crit); border-radius:6px; padding:10px 12px; margin-bottom:12px;">
+        <div style="color:var(--crit); font-weight:700; margin-bottom:4px;">&#9888; Deterioration Detected Since Last Acknowledgement</div>
+        <ul style="margin:4px 0 0 18px; padding:0; font-size:12px; color:var(--text);">
+          ${deltas.map(x => `<li>${x}</li>`).join('')}
+        </ul>
+      </div>
+    `;
+  }
+
+  if (warnings.length > 0 && !d.health_acknowledged) {
+    html += `
+      <div class="subhead" style="color:var(--crit);">Active Warning(s)</div>
+      <div style="background:rgba(248,81,73,0.08); border:1px solid rgba(248,81,73,0.4); border-radius:6px; padding:10px 12px; margin-bottom:12px;">
+        <ul style="margin:0 0 0 18px; padding:0; font-size:13px;">
+          ${warnings.map(w => `<li style="margin-bottom:3px;">${escHtml(w)}</li>`).join('')}
+        </ul>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px;">
+        <span style="font-size:12px; color:var(--muted); flex:1;">
+          Ignoring clears the red flag on Overview while keeping these counters as a baseline. Any increase will automatically re-flag this disk.
+        </span>
+        <button class="primary sm" onclick="ackDiskHealth('${safeName}')">Acknowledge / Ignore Warning</button>
+      </div>
+    `;
+  } else if (warnings.length > 0 && d.health_acknowledged) {
+    html += `
+      <div style="background:rgba(63,185,80,0.10); border:1px solid rgba(63,185,80,0.4); border-radius:6px; padding:10px 12px; margin-bottom:12px; font-size:12px;">
+        <strong style="color:var(--ok);">Acknowledged</strong> &mdash; No worsening detected since your last acknowledgement. Monitoring:
+        <ul style="margin:6px 0 0 18px; padding:0; color:var(--text);">
+          ${warnings.map(w => `<li>${escHtml(w)}</li>`).join('')}
+        </ul>
+      </div>
+    `;
+  } else {
+    html += `
+      <div style="background:rgba(63,185,80,0.10); border:1px solid rgba(63,185,80,0.4); border-radius:6px; padding:10px 12px; margin-bottom:12px; font-size:12px; color:var(--ok);">
+        No active health warnings on this disk.
+      </div>
+    `;
+  }
+
+  if (history.length > 0) {
+    html += `
+      <div class="subhead">Previously Acknowledged Warnings (${history.length})</div>
+      <div style="max-height:210px; overflow-y:auto; border:1px solid var(--border); border-radius:6px;">
+        <table style="font-size:12px; margin:0;">
+          <thead><tr><th>Date</th><th>Reason(s)</th><th>Counters</th></tr></thead>
+          <tbody>
+            ${history.map(h => `<tr>
+              <td class="mono" style="white-space:nowrap; color:var(--muted);">${new Date(h.acked_at * 1000).toLocaleString()}</td>
+              <td>${escHtml(h.reason)}</td>
+              <td class="mono" style="white-space:nowrap;">r:${h.reallocated_sectors} p:${h.pending_sectors} o:${h.offline_uncorrectable} b:${h.surface_bad_sectors}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  document.getElementById('hw-body').innerHTML = html;
+  document.getElementById('health-warn-modal-bg').classList.remove('hidden');
+}
+
+function closeHealthWarnModal() {
+  document.getElementById('health-warn-modal-bg').classList.add('hidden');
+}
+
+async function ackDiskHealth(name) {
+  await postAction('/api/disks/health-ack', { disk_name: name }, `Acknowledging health warning on '${name}'...`);
+  await refresh();
+  openHealthWarnModal(name);
 }
 
 async function saveDeviceOverride(name) {
@@ -1815,22 +1939,29 @@ async function refreshInner() {
     const tempHtml = d.temperature_c !== null && d.temperature_c !== undefined
       ? `<span class="mono" style="color:${d.temperature_c >= 55 ? 'var(--crit)' : d.temperature_c >= 45 ? 'var(--warn)' : 'var(--ok)'}; font-weight:600;">${d.temperature_c}&deg;C</span>`
       : '<span class="mono" style="color:var(--muted)">—</span>';
-    const isScanning = sc && sc.running && sc.current_disk === d.name;
+    const isScanning = sc && sc.running && (sc.current_disk === d.name || (Array.isArray(sc.active_disk_names) && sc.active_disk_names.includes(d.name)));
     const overdue = !d.last_surface_scan_at || (nowSec - d.last_surface_scan_at >= 30 * 86400);
+    const hasWarnings = Array.isArray(d.health_warnings) && d.health_warnings.length > 0;
+    const hasAckHistory = Array.isArray(d.health_ack_history) && d.health_ack_history.length > 0;
+    const isCriticalWarn = d.smart_health === 'CRITICAL' || d.surface_bad_sectors > 0 || d.pending_sectors > 0 || d.offline_uncorrectable > 0;
+    const safeName = d.name.replace(/'/g, "\\'");
     const scanBadge = d.missing
       ? '<span class="badge b-crit">Disconnected</span>'
       : isScanning
         ? '<span class="badge b-warn">Scanning...</span>'
-        : (d.smart_health === 'CRITICAL' || d.surface_bad_sectors > 0)
-          ? '<span class="badge b-crit">At Risk</span>'
-          : overdue
-            ? '<span class="badge b-muted">Waiting to Scan</span>'
-            : '<span class="badge b-ok">Healthy</span>';
+        : (hasWarnings && !d.health_acknowledged)
+          ? `<span class="badge ${isCriticalWarn ? 'b-crit' : 'b-warn'}" style="cursor:pointer; text-decoration:underline dotted;" title="Click to view warning details or acknowledge" onclick="openHealthWarnModal('${safeName}')">${isCriticalWarn ? 'At Risk' : 'Warning'}</span>`
+          : d.health_acknowledged
+            ? `<span class="badge b-ok" style="cursor:pointer; text-decoration:underline dotted;" title="Known warning acknowledged — click to view history (re-alerts if worsened)" onclick="openHealthWarnModal('${safeName}')">Healthy (Ack)</span>`
+            : hasAckHistory
+              ? `<span class="badge b-ok" style="cursor:pointer; text-decoration:underline dotted;" title="Click to view previously acknowledged health warnings" onclick="openHealthWarnModal('${safeName}')">Healthy</span>`
+              : overdue
+                ? '<span class="badge b-muted">Waiting to Scan</span>'
+                : '<span class="badge b-ok">Healthy</span>';
     const stateHtml = d.missing
       ? '<span class="badge b-crit">MISSING</span>'
       : stateBadge(d.state);
     const rowStyle = d.missing ? ' style="background:rgba(248,81,73,0.08);"' : '';
-    const safeName = d.name.replace(/'/g, "\\'");
     const sep = isWin ? '\\' : '/';
     const baseMount = d.mount_path.replace(/[\\/]+$/, '');
     const fullDataPath = d.data_root_rel ? `${baseMount}${sep}${d.data_root_rel}` : `${d.mount_path} (root)`;
@@ -1925,6 +2056,17 @@ async function refreshInner() {
                 : isBusy
                   ? '<span class="badge b-warn">Busy (Deferred)</span>'
                   : '<span class="badge b-ok">Idle</span>';
+          const hasWarnings = Array.isArray(d.health_warnings) && d.health_warnings.length > 0;
+          const hasAckHistory = Array.isArray(d.health_ack_history) && d.health_ack_history.length > 0;
+          const isCritWarn = d.smart_health === 'CRITICAL' || d.surface_bad_sectors > 0 || d.pending_sectors > 0 || d.offline_uncorrectable > 0;
+          const mSafeName = d.name.replace(/'/g, "\\'");
+          const smartCellBadge = (hasWarnings && !d.health_acknowledged)
+            ? `<span class="badge ${isCritWarn ? 'b-crit' : 'b-warn'}" style="cursor:pointer; text-decoration:underline dotted;" title="Click to view warning details or acknowledge" onclick="openHealthWarnModal('${mSafeName}')">${isCritWarn ? 'AT RISK' : 'WARNING'}</span>`
+            : d.health_acknowledged
+              ? `<span class="badge b-ok" style="cursor:pointer; text-decoration:underline dotted;" title="Warning acknowledged — click to view history" onclick="openHealthWarnModal('${mSafeName}')">ACK</span>`
+              : hasAckHistory
+                ? `<span style="cursor:pointer;" title="Click to view past acknowledged warnings" onclick="openHealthWarnModal('${mSafeName}')">${healthBadge(d.smart_health)}</span>`
+                : healthBadge(d.smart_health);
           return `<tr>
             <td><strong>${d.name}</strong><div class="mono" style="color:var(--muted); font-size:11px;">${d.device_path || d.mount_path}</div></td>
             <td>
@@ -1935,7 +2077,7 @@ async function refreshInner() {
             </td>
             <td class="mono">${scanDaysHtml}</td>
             <td>${tempHtml}</td>
-            <td>${healthBadge(d.smart_health)} <span class="mono" style="color:var(--muted); font-size:11px;">r:${d.reallocated_sectors} p:${d.pending_sectors} b:${d.surface_bad_sectors}</span></td>
+            <td>${smartCellBadge} <span class="mono" style="color:var(--muted); font-size:11px;">r:${d.reallocated_sectors} p:${d.pending_sectors} b:${d.surface_bad_sectors}</span></td>
             <td class="mono">${fmtPowerOnYearsDays(d.power_on_hours)}</td>
             <td>${ioBadge}</td>
           </tr>`;

@@ -726,11 +726,57 @@ fn spun_down_disks() -> &'static Mutex<std::collections::HashSet<i64>> {
     SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
-/// Wakes any HDDs that NIFS itself put into standby (`SPUN_DOWN_DISKS`) one-by-one with a
-/// 1.5s stagger before launching a multi-disk operation (parity sync or scrub) so SAS2 expanders
-/// and PSU rails are never slammed with 20-36 simultaneous spin-ups.
+/// Issues a genuine, uncached 4 KiB physical platter read at offset 1 MiB on `dev_path`
+/// (retrying briefly on transient `ERROR_NOT_READY` / os error 21 while the drive finishes
+/// spinning up). Unlike `fs::read` (NTFS RAM cache) or `smartctl -i` (answered from drive
+/// firmware RAM on many SATA HDDs without spinning up the platters), a raw platter read
+/// blocks synchronously until the drive is 100% spun up and ready for I/O.
 ///
-/// Fast-path: returns immediately (<1ms) whenever no disks are tracked as spun down.
+/// Returns `true` if the drive took >= 500 ms (indicating it physically spun up from standby).
+fn wake_disk_platter(dev_path: Option<&str>, mount_path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = Instant::now();
+    let mut raw_ok = false;
+    if let Some(dp) = dev_path {
+        for attempt in 0..6 {
+            let res = (|| -> std::io::Result<()> {
+                let mut f = std::fs::File::open(dp)?;
+                f.seek(SeekFrom::Start(1_048_576))?;
+                let mut buf = [0u8; 4096];
+                f.read_exact(&mut buf)?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    raw_ok = true;
+                    break;
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(11 | 16 | 21 | 170)) && attempt < 5 => {
+                    thread::sleep(Duration::from_secs(2));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if !raw_ok {
+        let marker = mount_path.join(nifs_core::config::DISK_MARKER_FILENAME);
+        let _ = std::fs::read(&marker);
+        if let Some(dp) = dev_path {
+            let _ = nifs_core::poll_smartctl(dp);
+        }
+    }
+    start.elapsed() >= Duration::from_millis(500)
+}
+
+/// Wakes any sleeping HDDs one-by-one via a synchronous uncached platter read before launching
+/// a multi-disk operation (parity sync or scrub), so SAS2 expanders and PSU rails are never
+/// slammed with 20-36 simultaneous spin-ups and no drive throws `ERROR_NOT_READY (os error 21)`
+/// mid-scan.
+///
+/// Fast-path: returns immediately (<1ms) whenever `idle_spindown_minutes == 0` and no disks are
+/// tracked as spun down. When spin-down is enabled, checks every active non-SSD disk sequentially
+/// (already-awake drives respond in ~2ms; physically sleeping drives spin up cleanly one at a time,
+/// even if cached VFS metadata reads previously reset their idle timer).
 pub fn staggered_wake_sleeping_disks(
     db_path: &Path,
     mounts: &MountManager,
@@ -740,12 +786,12 @@ pub fn staggered_wake_sleeping_disks(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    if tracked_sleeping.is_empty() {
-        return;
-    }
     let Ok(pool) = NifsPool::open(db_path) else {
         return;
     };
+    if pool.config().idle_spindown_minutes == 0 && tracked_sleeping.is_empty() {
+        return;
+    }
     let Ok(disks) = pool.db().list_disks() else {
         return;
     };
@@ -754,10 +800,7 @@ pub fn staggered_wake_sleeping_disks(
         if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
             break;
         }
-        if !tracked_sleeping.contains(&d.disk_id)
-            || d.state == DiskState::Offline
-            || d.state == DiskState::Retired
-        {
+        if d.state == DiskState::Offline || d.state == DiskState::Retired {
             continue;
         }
         let dev_path = pool
@@ -767,20 +810,20 @@ pub fn staggered_wake_sleeping_disks(
             .flatten()
             .and_then(|h| h.device_path)
             .filter(|s| !s.trim().is_empty());
-        // Wake this single drive cleanly before moving to the next
-        let marker = d.mount_path.join(nifs_core::config::DISK_MARKER_FILENAME);
-        let _ = std::fs::read(&marker);
-        if let Some(ref dev) = dev_path {
-            // Non-standby smartctl -i issues an ATA IDENTIFY, guaranteeing spin-up even if NTFS cached the marker
-            let _ = nifs_core::poll_smartctl(dev);
+        if is_ssd_disk(dev_path.as_deref()) {
+            continue;
         }
+        let was_tracked = tracked_sleeping.contains(&d.disk_id);
+        let physically_spun_up = wake_disk_platter(dev_path.as_deref(), &d.mount_path);
         if let Ok(mut set) = spun_down_disks().lock() {
             set.remove(&d.disk_id);
         }
-        mounts.record_disk_activity(d.disk_id);
-        woke_count += 1;
-        // Stagger 1.5s between sleeping drives so spin-up current & SAS PHY traffic stay smooth
-        thread::sleep(Duration::from_millis(1500));
+        if physically_spun_up || was_tracked {
+            mounts.record_disk_activity(d.disk_id);
+            woke_count += 1;
+            // Short breather after a real spin-up so SAS PHY traffic & PSU rails settle
+            thread::sleep(Duration::from_millis(1000));
+        }
     }
     if woke_count > 0 {
         pool.log_event(
@@ -1827,11 +1870,21 @@ impl ScanJobManager {
                         let picked: Option<(DiskRecord, Option<nifs_core::DiskHealthRecord>)> = {
                             let Ok(mut c) = coord_w.lock() else { break };
                             let all_disks = wpool.db().list_disks().unwrap_or_default();
-                            let mut candidates: Vec<(bool, u64, i64, DiskRecord, Option<nifs_core::DiskHealthRecord>)> =
-                                Vec::new();
+                            let mut partial_candidates = Vec::new();
+                            let mut fresh_candidates = Vec::new();
+                            let mut total_partial_disks = 0usize;
                             for d in all_disks {
                                 if d.state != DiskState::Active {
                                     continue;
+                                }
+                                let health = wpool.db().get_disk_health(d.disk_id).ok().flatten();
+                                let progress_bytes = health
+                                    .as_ref()
+                                    .map(|h| h.surface_scan_progress_bytes)
+                                    .unwrap_or(0);
+                                let is_partial = progress_bytes > 0;
+                                if is_partial {
+                                    total_partial_disks += 1;
                                 }
                                 if c.in_flight.contains(&d.disk_id) || c.completed.contains(&d.disk_id) {
                                     continue;
@@ -1841,22 +1894,16 @@ impl ScanJobManager {
                                         continue;
                                     }
                                 }
-                                let health = wpool.db().get_disk_health(d.disk_id).ok().flatten();
                                 let dev = health.as_ref().and_then(|h| h.device_path.as_deref());
                                 if !force_surface && is_ssd_disk(dev) {
                                     let _ = wpool.db().record_surface_scan(d.disk_id, 0, now_unix);
                                     c.completed.insert(d.disk_id);
                                     continue;
                                 }
-                                let progress_bytes = health
-                                    .as_ref()
-                                    .map(|h| h.surface_scan_progress_bytes)
-                                    .unwrap_or(0);
                                 let last_scan = health
                                     .as_ref()
                                     .and_then(|h| h.last_surface_scan_at)
                                     .unwrap_or(0);
-                                let is_partial = progress_bytes > 0;
                                 let is_due = force_surface
                                     || is_partial
                                     || (now_unix - last_scan >= policy_w.surface_scan_interval_secs);
@@ -1869,25 +1916,62 @@ impl ScanJobManager {
                                 {
                                     continue;
                                 }
-                                candidates.push((is_partial, progress_bytes, last_scan, d, health));
+                                if is_partial {
+                                    partial_candidates.push((progress_bytes, last_scan, d, health));
+                                } else {
+                                    fresh_candidates.push((last_scan, d, health));
+                                }
                             }
-                            // Sort: partial=true first, then highest progress_bytes desc, then oldest last_scan asc
-                            candidates.sort_by(|a, b| {
-                                b.0.cmp(&a.0)
-                                    .then_with(|| b.1.cmp(&a.1))
-                                    .then_with(|| a.2.cmp(&b.2))
-                            });
-                            if let Some((_, _, _, disk, health)) = candidates.into_iter().next() {
+                            // 1. Always resume partially-complete disks first (highest saved progress first)
+                            partial_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            if let Some((_, _, disk, health)) = partial_candidates.into_iter().next() {
                                 c.in_flight.insert(disk.disk_id);
                                 c.yielded_until.remove(&disk.disk_id);
                                 Some((disk, health))
-                            } else {
+                            } else if !force_surface && total_partial_disks >= max_concurrent.saturating_mul(2) {
+                                // Cap concurrent partially-started scans (e.g., at 2× max_concurrent) so a
+                                // library sweep across many drives doesn't spawn 10+ tiny partial scans;
+                                // wait for one of the existing partial disks to become idle instead.
                                 None
+                            } else {
+                                // 2. Otherwise pick the oldest overdue disk (never-scanned = 0 first)
+                                fresh_candidates.sort_by_key(|(last_scan, _, _)| *last_scan);
+                                if let Some((_, disk, health)) = fresh_candidates.into_iter().next() {
+                                    c.in_flight.insert(disk.disk_id);
+                                    c.yielded_until.remove(&disk.disk_id);
+                                    Some((disk, health))
+                                } else {
+                                    None
+                                }
                             }
                         };
 
                         let Some((disk, health_rec)) = picked else {
-                            // No idle overdue disk right now; exit worker cleanly
+                            // If partially-complete disks exist (waiting to become idle), sleep briefly
+                            // and retry instead of exiting the worker or starting more new disks!
+                            let has_waiting_partials = wpool
+                                .db()
+                                .list_disks()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|d| {
+                                    d.state == DiskState::Active
+                                        && wpool
+                                            .db()
+                                            .get_disk_health(d.disk_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|h| h.surface_scan_progress_bytes > 0)
+                                            .unwrap_or(false)
+                                        && !coord_w
+                                            .lock()
+                                            .map(|c| c.in_flight.contains(&d.disk_id))
+                                            .unwrap_or(false)
+                                });
+                            if has_waiting_partials && !cancel_w.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_secs(5));
+                                continue;
+                            }
                             break;
                         };
 
@@ -2065,16 +2149,58 @@ impl ScanJobManager {
                                     c.completed.insert(disk_id);
                                     c.total_completed_count += 1;
                                     mounts_w.record_disk_activity(disk_id);
-                                    wpool.log_event(
-                                        "INFO",
-                                        "SCAN",
-                                        &format!(
-                                            "Surface scan complete on '{}' ({:.1} GiB verified, {} bad sectors).",
-                                            disk.name,
-                                            sr.bytes_read as f64 / (1024.0 * 1024.0 * 1024.0),
-                                            sr.unreadable_blocks
-                                        ),
-                                    );
+                                    let gib = sr.bytes_read as f64 / (1024.0 * 1024.0 * 1024.0);
+                                    if sr.unreadable_blocks > 0 {
+                                        let grew = sr.unreadable_blocks > initial_bad;
+                                        let severe = sr.unreadable_blocks >= 2 || grew;
+                                        let log_lvl = if severe { "ERROR" } else { "WARN" };
+                                        let alert_sev = if severe { "CRITICAL" } else { "WARNING" };
+                                        let msg = if initial_bad > 0 && grew {
+                                            format!(
+                                                "Surface scan on '{}' found {} bad sector(s) (increased from {} — drive is deteriorating; {:.1} GiB verified).",
+                                                disk.name, sr.unreadable_blocks, initial_bad, gib
+                                            )
+                                        } else {
+                                            format!(
+                                                "Surface scan on '{}' found {} bad sector(s) ({:.1} GiB verified).",
+                                                disk.name, sr.unreadable_blocks, gib
+                                            )
+                                        };
+                                        wpool.log_event(log_lvl, "SCAN", &msg);
+                                        let alert_msg = if initial_bad > 0 && grew {
+                                            format!(
+                                                "Disk '{}' surface scan found {} bad sector(s) (up from {}) — drive deteriorating!",
+                                                disk.name, sr.unreadable_blocks, initial_bad
+                                            )
+                                        } else {
+                                            format!(
+                                                "Disk '{}' surface scan found {} unreadable/bad sector(s).",
+                                                disk.name, sr.unreadable_blocks
+                                            )
+                                        };
+                                        let already = wpool
+                                            .db()
+                                            .has_alert_with_exact_message(Some(disk_id), alert_sev, &alert_msg)
+                                            .unwrap_or(false);
+                                        if !already {
+                                            let now_ts = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|t| t.as_secs() as i64)
+                                                .unwrap_or(0);
+                                            let _ = wpool
+                                                .db()
+                                                .add_alert(Some(disk_id), alert_sev, &alert_msg, now_ts);
+                                        }
+                                    } else {
+                                        wpool.log_event(
+                                            "INFO",
+                                            "SCAN",
+                                            &format!(
+                                                "Surface scan complete on '{}' ({:.1} GiB verified, 0 bad sectors).",
+                                                disk.name, gib
+                                            ),
+                                        );
+                                    }
                                     if sr.unreadable_blocks >= policy_w.critical_bad_sectors {
                                         should_evac = true;
                                     }
