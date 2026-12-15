@@ -13,7 +13,8 @@ Drop any mix of drives into one pool, mount it as a single drive letter or folde
 - **Zero-copy adoption & zero-recalc maintenance:** Adopt existing StableBit DrivePool (`PoolPart.*`) folders or plain drives in-place. Move folders, rename files, rebalance drives, or drain a failing disk without recalculating parity.
 - **Set-and-forget automation:** Flexible auto-sync schedules (including write-threshold + daily catch-up), timed Pause/Resume, rolling BLAKE3 bit-rot scrubbing with auto-heal, standby-safe S.M.A.R.T. & temperature monitoring, idle-aware surface scanning, and redundant database backup copies.
 - **Virtual & Custom Subset Volumes:** Mount the whole pool, carve out quota-capped virtual drives, or mount custom folder-subset views (with exclusions and live hot-reload) — see [MANUAL.md](MANUAL.md) for full details.
-- **All-in-one embedded Web Dashboard:** Manage drives, mounts, live write schemes, duplicate cleanup, direct in-pool recovery, and Discord/email/webhook alerts from any browser on your LAN.
+- **All-in-one embedded Web Dashboard:** 100% prowser-based pool configuration and management.
+- **Configurable Alerting:** Receive alerts and updates via email or webhook (Discord, slack, etc).
 
 ---
 
