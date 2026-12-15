@@ -28,15 +28,15 @@ Drop any mix of drives into one pool, mount it as a single drive letter or folde
 
 | | **NIFS** | **DrivePool + SnapRAID** | **Unraid** | **ZFS (RAIDZ)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Platform** | Windows & Linux (single binary) | Windows only (DrivePool) + separate CLI tool | Dedicated Linux OS (USB boot) | Linux / BSD / TrueNAS |
-| **License & Cost** | Free & public domain (Unlicense) | Paid (DrivePool + Scanner) + free CLI | Paid subscription / license | Free & open source |
-| **Mix arbitrary drive sizes?** | Yes — add 1 drive of any size anytime | Yes, but parity drives must be ≥ largest data drive | Yes, but parity drives must be ≥ largest data drive | Rigid vdev geometry; awkward to expand 1 drive at a time |
+| **Platform** | Windows & Linux | Windows only (DrivePool) + separate CLI tool | Dedicated Linux OS (USB boot) | Linux / BSD / TrueNAS |
+| **License & Cost** | Free & public domain | Paid (DrivePool + Scanner) + free CLI | Paid subscription / license | Free & open source |
+| **Mix arbitrary drive sizes?** | Yes — add 1 drive of any size anytime | Yes, but parity drives must be ≥ largest data drive | Yes, but parity drives must be ≥ largest data drive | Rigid vdev geometry; awkward to expand |
 | **Dedicated parity drives required?** | **No** — parity is distributed in movable chunks | Yes (1–6 dedicated largest drives) | Yes (1–2 dedicated largest drives) | N/A (striped across vdev) |
 | **Max simultaneous drive failures** | Up to **16** (`P = 0..16`), changeable anytime | Up to 6 | Up to 2 | Up to 3 per vdev (RAIDZ3) |
 | **Files readable if pool exceeds failure limit?** | **Yes** — whole native files on every surviving disk | Yes | Yes | **No** — entire vdev is lost |
 | **Rebalance / move folders without parity recalc?** | **Yes** — zero recalc | No (SnapRAID must recompute moved data) | Real-time parity writes on every move | N/A (block-level) |
-| **RAM usage on 200+ TB pools** | Low & constant (~50–150 MB) | High (SnapRAID holds full content map in RAM) | Low | High (ARC + scrub memory) |
-| **Built-in Web UI, health & alerts** | **Yes** — all in one binary | Separate paid apps + manual scripts | Yes | Yes (via TrueNAS) |
+| **RAM usage on large pools** | Very low (~50–150 MB) | High (SnapRAID holds full content map in RAM) | Low | High (ARC + scrub memory) |
+| **Built-in Web UI, health & alerts** | Yes | Separate apps + manual scripts | Yes | Yes (via TrueNAS) |
 
 **When to choose ZFS instead:** NIFS is built for media libraries, archives, and bulk home-server storage. If you need real-time block-level protection for high-IOPS databases or VM disks, ZFS is the better tool.
 
