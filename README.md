@@ -110,7 +110,7 @@ cargo build --release --bin nifs
 
 ## Project status
 
-Software is considered feature-complete and reasonably well tested on windows.  It runs on linux, but has not been thoroughly tested.  PRs welcome.
+Software is considered feature-complete and reasonably well tested on windows.  It runs on linux, but has not been thoroughly tested.  Minor tweaks and improvements will be made as I find things that need them.  PRs welcome.
 
 ---
 
