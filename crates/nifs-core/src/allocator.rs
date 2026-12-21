@@ -2,7 +2,7 @@
 
 use crate::config::{PoolConfig, PARITY_DIR_NAME};
 use crate::db::{
-    ChunkKind, ChunkRecord, DiskRecord, DiskState, FileState, MetadataDb, StripeState,
+    ChunkKind, ChunkRecord, DiskRecord, DiskState, FileRecord, FileState, MetadataDb, StripeState,
 };
 use crate::error::{Result, NifsError};
 
@@ -195,6 +195,190 @@ pub fn allocate_dirty_files(db: &MetadataDb, cfg: &PoolConfig) -> Result<Allocat
     allocate_dirty_files_with_progress(db, cfg, |_, _| {})
 }
 
+/// Precomputed in-place block-diff plan for a `MODIFIED` file whose existing extents can be kept
+/// in place (avoiding chunk fragmentation and full-file parity recomputation when only a few
+/// blocks changed, such as `mkvpropedit` metadata/artwork attachment updates).
+struct InPlaceDiffPlan {
+    dirty_ranges: Vec<(i64, u64, u64)>,
+    shrink_updates: Vec<(i64, u64)>,
+    shrink_deletes: Vec<i64>,
+    tail_append: Option<(u64, u64)>,
+}
+
+fn coalesce_block_ranges(stripe_id: i64, mut blocks: Vec<u64>, out: &mut Vec<(i64, u64, u64)>) {
+    if blocks.is_empty() {
+        return;
+    }
+    blocks.sort_unstable();
+    blocks.dedup();
+    let mut start = blocks[0];
+    let mut prev = blocks[0];
+    for &b in &blocks[1..] {
+        if b == prev + 1 {
+            prev = b;
+        } else {
+            out.push((stripe_id, start, prev + 1));
+            start = b;
+            prev = b;
+        }
+    }
+    out.push((stripe_id, start, prev + 1));
+}
+
+/// Runs a read-only BLAKE3 block-diff pass over `MODIFIED` files **outside** any SQLite write
+/// transaction so multi-GiB file reads never hold the DB lock.
+///
+/// For any modified file >= 4 blocks that already has contiguous extents from offset 0:
+/// - Compares every full interior 1 MiB block against stored `block_hashes` using BLAKE3.
+/// - Marks ONLY changed blocks (plus up to 2 partial boundary blocks per extent) as dirty.
+/// - If the file grew (e.g. `mkvpropedit --add-attachment` appending poster/NFO artwork),
+///   keeps the entire existing body in place and queues ONLY the tiny appended tail as a new extent.
+fn precompute_inplace_modified_diffs(
+    db: &MetadataDb,
+    cfg: &PoolConfig,
+) -> Result<HashMap<i64, InPlaceDiffPlan>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let modified = db.list_files_by_states(&[FileState::Modified])?;
+    if modified.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let bs = cfg.block_size.max(1);
+    let disks: HashMap<i64, DiskRecord> = db
+        .list_disks()?
+        .into_iter()
+        .map(|d| (d.disk_id, d))
+        .collect();
+    let mut chunk_hash_cache: HashMap<i64, HashMap<u64, [u8; 32]>> = HashMap::new();
+    let mut buf = vec![0u8; bs as usize];
+    let mut plans = HashMap::new();
+
+    for f in modified {
+        if f.size_bytes == 0 {
+            continue;
+        }
+        let Some(disk) = disks.get(&f.disk_id) else {
+            continue;
+        };
+        let extents = db.list_extents_with_stripe_for_file(f.file_id)?;
+        if extents.is_empty() {
+            continue;
+        }
+        // Verify extents are contiguous from offset 0 and total at least 4 blocks
+        let mut old_total_len = 0u64;
+        let mut contiguous = true;
+        for (ext, _) in &extents {
+            if ext.file_offset != old_total_len {
+                contiguous = false;
+                break;
+            }
+            old_total_len = old_total_len.saturating_add(ext.length_bytes);
+        }
+        if !contiguous || old_total_len < 4 * bs {
+            continue;
+        }
+
+        let abs_path = if disk.data_root_rel.is_empty() {
+            disk.mount_path.join(&f.rel_path)
+        } else {
+            disk.mount_path.join(&disk.data_root_rel).join(&f.rel_path)
+        };
+        let Ok(mut file) = std::fs::File::open(&abs_path) else {
+            continue;
+        };
+
+        let mut dirty_ranges = Vec::new();
+        let mut shrink_updates = Vec::new();
+        let mut shrink_deletes = Vec::new();
+        let mut read_ok = true;
+
+        for (ext, stripe_id) in &extents {
+            if ext.file_offset >= f.size_bytes {
+                let s = ext.chunk_offset / bs;
+                let e = (ext.chunk_offset.saturating_add(ext.length_bytes)).div_ceil(bs);
+                dirty_ranges.push((*stripe_id, s, e));
+                shrink_deletes.push(ext.extent_id);
+                continue;
+            }
+
+            let kept_len = ext.length_bytes.min(f.size_bytes - ext.file_offset);
+            let mut dirty_blocks = Vec::new();
+            if kept_len < ext.length_bytes {
+                let ts = (ext.chunk_offset.saturating_add(kept_len)) / bs;
+                let te = (ext.chunk_offset.saturating_add(ext.length_bytes)).div_ceil(bs);
+                for b in ts..te {
+                    dirty_blocks.push(b);
+                }
+                shrink_updates.push((ext.extent_id, kept_len));
+            }
+
+            let b_start = ext.chunk_offset / bs;
+            let b_end = (ext.chunk_offset.saturating_add(kept_len)).div_ceil(bs);
+            if !chunk_hash_cache.contains_key(&ext.chunk_id) {
+                let h = db.list_block_hashes_for_chunk(ext.chunk_id)?;
+                chunk_hash_cache.insert(ext.chunk_id, h);
+            }
+            let stored = &chunk_hash_cache[&ext.chunk_id];
+
+            if stored.is_empty() {
+                // No stored block hashes (e.g. compact DB restore) — safely mark full extent dirty
+                dirty_ranges.push((*stripe_id, b_start, b_end));
+                continue;
+            }
+
+            for b in b_start..b_end {
+                let blk_chunk_start = b * bs;
+                let blk_chunk_end = blk_chunk_start + bs;
+                let is_full_interior = blk_chunk_start >= ext.chunk_offset
+                    && blk_chunk_end <= ext.chunk_offset.saturating_add(kept_len);
+                if !is_full_interior {
+                    // Partial boundary block (may share a 1 MiB block with an adjacent 4 KiB-packed file)
+                    dirty_blocks.push(b);
+                    continue;
+                }
+                let seek_off = ext.file_offset + (blk_chunk_start - ext.chunk_offset);
+                if file.seek(SeekFrom::Start(seek_off)).is_err()
+                    || file.read_exact(&mut buf).is_err()
+                {
+                    read_ok = false;
+                    break;
+                }
+                let actual = *blake3::hash(&buf).as_bytes();
+                if stored.get(&b) != Some(&actual) {
+                    dirty_blocks.push(b);
+                }
+            }
+            if !read_ok {
+                break;
+            }
+            coalesce_block_ranges(*stripe_id, dirty_blocks, &mut dirty_ranges);
+        }
+
+        if !read_ok {
+            continue;
+        }
+
+        let tail_append = if f.size_bytes > old_total_len {
+            Some((old_total_len, f.size_bytes - old_total_len))
+        } else {
+            None
+        };
+
+        plans.insert(
+            f.file_id,
+            InPlaceDiffPlan {
+                dirty_ranges,
+                shrink_updates,
+                shrink_deletes,
+                tail_append,
+            },
+        );
+    }
+
+    Ok(plans)
+}
+
 /// Like [`allocate_dirty_files`], emitting `(files_done, files_total)` progress updates so the
 /// UI can display a live progress bar during large initial allocations.
 pub fn allocate_dirty_files_with_progress<F>(
@@ -205,8 +389,9 @@ pub fn allocate_dirty_files_with_progress<F>(
 where
     F: FnMut(usize, usize),
 {
+    let inplace_plans = precompute_inplace_modified_diffs(db, cfg)?;
     db.conn().execute_batch("BEGIN IMMEDIATE")?;
-    match allocate_dirty_files_inner(db, cfg, &mut on_progress) {
+    match allocate_dirty_files_inner(db, cfg, inplace_plans, &mut on_progress) {
         Ok(rep) => {
             db.conn().execute_batch("COMMIT")?;
             Ok(rep)
@@ -221,6 +406,7 @@ where
 fn allocate_dirty_files_inner<F>(
     db: &MetadataDb,
     cfg: &PoolConfig,
+    mut inplace_plans: HashMap<i64, InPlaceDiffPlan>,
     on_progress: &mut F,
 ) -> Result<AllocationReport>
 where
@@ -247,6 +433,8 @@ where
     // 1. Handle DELETED and MODIFIED files first (indexed query — never scans millions of CLEAN files!)
     let del_and_mod = db.list_files_by_states(&[FileState::Deleted, FileState::Modified])?;
     let bs = cfg.block_size.max(1);
+    let mut handled_inplace: HashSet<i64> = HashSet::new();
+    let mut tail_appends: Vec<(FileRecord, u64, u64)> = Vec::new();
     for f in del_and_mod {
         match f.state {
             FileState::Deleted => {
@@ -261,12 +449,41 @@ where
                 report.files_removed += 1;
             }
             FileState::Modified => {
-                let affected = db.delete_extents_for_file_with_ranges(f.file_id)?;
-                for (sid, chunk_off, len) in affected {
-                    let start_blk = chunk_off / bs;
-                    let end_blk = (chunk_off.saturating_add(len)).div_ceil(bs);
-                    db.mark_stripe_range_dirty(sid, start_blk, end_blk)?;
-                    dirty_set.insert(sid);
+                if let Some(plan) = inplace_plans.remove(&f.file_id) {
+                    for ext_id in &plan.shrink_deletes {
+                        db.delete_extent_by_id(*ext_id)?;
+                    }
+                    for (ext_id, new_len) in &plan.shrink_updates {
+                        db.update_extent_length(*ext_id, *new_len)?;
+                    }
+                    for (sid, s, e) in &plan.dirty_ranges {
+                        db.mark_stripe_range_dirty(*sid, *s, *e)?;
+                        dirty_set.insert(*sid);
+                    }
+                    handled_inplace.insert(f.file_id);
+                    if let Some((tail_off, tail_len)) = plan.tail_append {
+                        if active_disk_ids.contains(&f.disk_id) {
+                            tail_appends.push((f, tail_off, tail_len));
+                        }
+                    } else if !plan.dirty_ranges.is_empty()
+                        || !plan.shrink_deletes.is_empty()
+                        || !plan.shrink_updates.is_empty()
+                    {
+                        // Mark NEW (with existing extents) so interrupted syncs skip re-hashing
+                        // and sync_single_stripe marks it CLEAN once its dirty stripe finishes.
+                        db.set_file_state(f.file_id, FileState::New)?;
+                    } else {
+                        // Zero bytes changed (e.g. mtime-only touch): immediately CLEAN!
+                        db.set_file_state(f.file_id, FileState::Clean)?;
+                    }
+                } else {
+                    let affected = db.delete_extents_for_file_with_ranges(f.file_id)?;
+                    for (sid, chunk_off, len) in affected {
+                        let start_blk = chunk_off / bs;
+                        let end_blk = (chunk_off.saturating_add(len)).div_ceil(bs);
+                        db.mark_stripe_range_dirty(sid, start_blk, end_blk)?;
+                        dirty_set.insert(sid);
+                    }
                 }
             }
             _ => {}
@@ -287,31 +504,33 @@ where
         }
     }
 
-    // Load ONLY MODIFIED files and NEW files that do NOT yet have extents allocated.
-    // When resuming an interrupted sync, already-allocated NEW files are skipped in O(1)!
-    let pending_files: Vec<_> = db
-        .list_unallocated_new_and_modified_files()?
-        .into_iter()
-        .filter(|f| active_disk_ids.contains(&f.disk_id))
-        .collect();
-    let total_pending = pending_files.len();
+    // Load ONLY MODIFIED files (not handled in-place) and NEW files that do NOT yet have extents.
+    // Combine with any in-place tail appends into unified `(file, start_offset, bytes_to_alloc)` tasks.
+    let mut alloc_tasks: Vec<(FileRecord, u64, u64)> = tail_appends;
+    for f in db.list_unallocated_new_and_modified_files()? {
+        if active_disk_ids.contains(&f.disk_id) && !handled_inplace.contains(&f.file_id) {
+            let sz = f.size_bytes;
+            alloc_tasks.push((f, 0, sz));
+        }
+    }
+    let total_pending = alloc_tasks.len();
     on_progress(0, total_pending);
 
-    // 2. Track per-disk total projected bytes (existing chunks + pending unallocated files)
+    // 2. Track per-disk total projected bytes (existing chunks + pending unallocated bytes)
     //    BEFORE allocating stripes, so a disk that is about to fill up (e.g., a small 8 GB drive)
     //    is NEVER counted on to hold parity for other drives' stripes!
     let mut disk_used: HashMap<i64, u64> = HashMap::new();
     for d in &disks {
         disk_used.insert(d.disk_id, db.disk_allocated_bytes(d.disk_id)?);
     }
-    for f in &pending_files {
+    for (f, _, bytes_to_alloc) in &alloc_tasks {
         let e = disk_used.entry(f.disk_id).or_insert(0);
-        *e = e.saturating_add(align_up(f.size_bytes, pack_align));
+        *e = e.saturating_add(align_up(*bytes_to_alloc, pack_align));
     }
 
-    // 3. Allocate extents for unallocated NEW and MODIFIED files on their respective disks
-    for (idx, f) in pending_files.into_iter().enumerate() {
-        if f.size_bytes == 0 {
+    // 3. Allocate extents for unallocated NEW/MODIFIED files and in-place tail appends
+    for (idx, (f, start_offset, bytes_to_alloc)) in alloc_tasks.into_iter().enumerate() {
+        if bytes_to_alloc == 0 {
             // Zero-byte files need no parity extents
             db.set_file_state(f.file_id, FileState::Clean)?;
             report.files_allocated += 1;
@@ -321,8 +540,8 @@ where
             continue;
         }
 
-        let mut file_offset = 0u64;
-        let mut remaining = f.size_bytes;
+        let mut file_offset = start_offset;
+        let mut remaining = bytes_to_alloc;
 
         while remaining > 0 {
             let (chunk, offset_in_chunk, avail) = find_or_create_data_chunk(
@@ -350,6 +569,11 @@ where
 
             file_offset += take;
             remaining -= take;
+        }
+
+        if start_offset > 0 {
+            // Tail append complete: mark NEW so interrupted syncs skip re-diffing this file
+            db.set_file_state(f.file_id, FileState::New)?;
         }
 
         report.files_allocated += 1;

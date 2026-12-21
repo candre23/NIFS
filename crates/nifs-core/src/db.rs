@@ -1346,6 +1346,55 @@ impl MetadataDb {
         Ok(out)
     }
 
+    /// Lists a file's extents along with each extent's parent `stripe_id`, ordered by `file_offset`.
+    pub fn list_extents_with_stripe_for_file(
+        &self,
+        file_id: i64,
+    ) -> Result<Vec<(ExtentRecord, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.extent_id, e.file_id, e.file_offset, e.chunk_id, e.chunk_offset,
+                    e.length_bytes, c.stripe_id
+             FROM file_extents e
+             JOIN chunks c ON c.chunk_id = e.chunk_id
+             WHERE e.file_id = ?1
+             ORDER BY e.file_offset",
+        )?;
+        let rows = stmt.query_map(params![file_id], |r| {
+            Ok((
+                ExtentRecord {
+                    extent_id: r.get(0)?,
+                    file_id: r.get(1)?,
+                    file_offset: r.get::<_, i64>(2)? as u64,
+                    chunk_id: r.get(3)?,
+                    chunk_offset: r.get::<_, i64>(4)? as u64,
+                    length_bytes: r.get::<_, i64>(5)? as u64,
+                },
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_extent_length(&self, extent_id: i64, new_length: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_extents SET length_bytes = ?1 WHERE extent_id = ?2",
+            params![new_length as i64, extent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_extent_by_id(&self, extent_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM file_extents WHERE extent_id = ?1",
+            params![extent_id],
+        )?;
+        Ok(())
+    }
+
     /// Writes block hashes in bounded transactions (25,000 rows per batch) using a cached prepared
     /// statement so large 64 GiB stripes never hold the SQLite write lock long enough to starve
     /// concurrent Web UI / background writers.

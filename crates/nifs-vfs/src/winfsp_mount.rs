@@ -472,6 +472,13 @@ impl FileSystemContext for WinFspAdapter {
             });
         }
         let vpath = vpath_str.to_string();
+        // WinFsp `create()` is only called for new files/directories (e.g. FILE_CREATE /
+        // CREATE_NEW). If the path already exists on any pool disk, we MUST return
+        // STATUS_OBJECT_NAME_COLLISION so Windows Explorer shows its Replace/Skip prompt
+        // instead of silently truncating and overwriting the existing file!
+        if self.vfs.stat(&vpath).is_ok() {
+            return Err(STATUS_OBJECT_NAME_COLLISION.into());
+        }
         let is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
 
         if is_dir {

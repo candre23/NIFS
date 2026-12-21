@@ -815,3 +815,68 @@ fn chaos_incremental_block_range_sync_after_delete_and_append() {
     assert_eq!(fs::read(rec_dir.join("a_9.bin")).unwrap(), vec![10u8; 64 * 1024]);
     assert!(!rec_dir.join("a_3.bin").exists());
 }
+
+#[test]
+fn chaos_inplace_block_diff_and_tail_append_for_mkvpropedit() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let root = TempDir::new().unwrap();
+    let db_path = root.path().join("nifs.db");
+    let mut cfg = PoolConfig::new("mkv-delta", 2, 1).unwrap();
+    cfg.chunk_size = 1024 * 1024; // 1 MiB chunks
+    cfg.block_size = 4 * 1024;    // 4 KiB blocks (256 blocks per chunk)
+
+    let pool = NifsPool::init(&db_path, cfg).unwrap();
+    let mut dirs = Vec::new();
+    for i in 0..3 {
+        let d = root.path().join(format!("disk_{i}"));
+        fs::create_dir_all(&d).unwrap();
+        pool.add_disk(&format!("disk_{i}"), &d, Some(""), 16 * 1024 * 1024, Some(92.0))
+            .unwrap();
+        dirs.push(d);
+    }
+
+    // Create a 128-block (512 KiB) "movie.mkv" on disk_0 and a 64-block file on disk_1
+    let movie_path = dirs[0].join("movie.mkv");
+    let mut movie_bytes: Vec<u8> = (0..(128 * 4096)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    fs::write(&movie_path, &movie_bytes).unwrap();
+    fs::write(dirs[1].join("other.mkv"), vec![0x42u8; 64 * 4096]).unwrap();
+
+    let init_rep = pool.sync().unwrap();
+    assert_eq!(init_rep.sync.blocks_encoded, 128);
+
+    // Simulate `mkvpropedit --add-attachment`:
+    // 1. Modify 512 bytes in Block 0 (EBML SeekHead / header)
+    // 2. Append 12 KiB (3 blocks) of NFO + poster artwork at EOF
+    for b in &mut movie_bytes[0..512] {
+        *b ^= 0xAA;
+    }
+    let attachment = vec![0x7Du8; 3 * 4096 + 333];
+    movie_bytes.extend_from_slice(&attachment);
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&movie_path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&movie_bytes[0..512]).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(&attachment).unwrap();
+    }
+
+    // Sync MUST diff in-place: only Block 0 + 3-4 tail blocks should be encoded (NOT all 132 blocks!)
+    let mod_rep = pool.sync().unwrap();
+    assert_eq!(mod_rep.scan.modified_files, 1);
+    assert!(
+        mod_rep.sync.blocks_encoded <= 8,
+        "in-place block-diff + tail append should encode <= 8 blocks, not full 132-block movie (encoded {})",
+        mod_rep.sync.blocks_encoded
+    );
+    assert_eq!(pool.scrub(false).unwrap().corrupt_blocks_found, 0);
+
+    // Wipe disk_0 completely and recover from parity -> entire modified+appended MKV must match byte-for-byte!
+    fs::remove_dir_all(&dirs[0]).unwrap();
+    let rec_dir = root.path().join("recovered_d0");
+    let rec = pool.recover_disk_by_name("disk_0", &[], &rec_dir).unwrap();
+    assert_eq!(rec.files_restored, 1);
+    let recovered = fs::read(rec_dir.join("movie.mkv")).unwrap();
+    assert_eq!(recovered.len(), movie_bytes.len());
+    assert_eq!(recovered, movie_bytes);
+}

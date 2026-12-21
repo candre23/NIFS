@@ -1777,7 +1777,7 @@ impl ScanJobManager {
                     } else {
                         0.0
                     };
-                    names.push(format!("{} ({:.0}%)", s.disk_name, dpct));
+                    names.push(format!("{} ({:.1}%)", s.disk_name, dpct));
                     raw_names.push(s.disk_name.clone());
                     bytes_done = bytes_done.saturating_add(s.bytes_scanned);
                     bytes_est = bytes_est.saturating_add(s.total_bytes_est);

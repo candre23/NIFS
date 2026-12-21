@@ -362,7 +362,7 @@ impl Filesystem for FuseAdapter {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
         if self.vfs.volume().read_only {
@@ -374,6 +374,10 @@ impl Filesystem for FuseAdapter {
             return;
         };
         let child = join_vpath(&parent_path, &name.to_string_lossy());
+        if (flags & libc::O_EXCL) != 0 && self.vfs.stat(&child).is_ok() {
+            reply.error(libc::EEXIST);
+            return;
+        }
         let (disk_id, real_path) = match self.vfs.create_empty_file_with_hint(&child, 0) {
             Ok(res) => res,
             Err(e) => {
