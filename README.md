@@ -1,6 +1,6 @@
 # NIFS Isn't a File System
 
-**NIFS** is a free, public-domain, cross-platform **disk pooling, distributed snapshot-parity, and disk health monitoring** tool written in Rust.
+**NIFS** is a free, cross-platform **disk pooling, distributed snapshot-parity, and disk health monitoring** tool written in Rust.
 
 Drop any mix of drives into one pool, mount it as a single drive letter or folder, and protect it against simultaneous drive failures — **without reformatting your disks, splitting your files, or dedicating your biggest drives solely to parity**. Everything runs from one lightweight binary with a built-in Web Dashboard.
 
@@ -110,7 +110,11 @@ cargo build --release --bin nifs
 
 ## Project status
 
-Software is considered feature-complete and reasonably well tested on windows.  It runs on linux, but has not been thoroughly tested.  Minor tweaks and improvements will be made as I find things that need them.  PRs welcome.
+Software is considered feature-complete and reasonably well tested (on my system only) on windows.  It runs on linux, but has not been thoroughly tested.  Minor tweaks and improvements will be made as I find things that need them.  PRs welcome.
+
+### Will you add feature XYZ?
+
+You can ask.  But unless it's something I would find personally useful, probably not.
 
 ---
 
