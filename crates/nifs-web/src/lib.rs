@@ -27,6 +27,7 @@ pub fn serve_web(db_path: PathBuf, bind_addr: &str) -> io::Result<()> {
     let mounts = Arc::new(MountManager::new());
     let scans = Arc::new(ScanJobManager::new());
     let syncs = Arc::new(SyncJobManager::new());
+    syncs.load_persisted_pause(&db_path);
     let recovers = Arc::new(RecoverJobManager::new());
     let scrubs = Arc::new(ScrubJobManager::new());
     let dedupes = Arc::new(DedupeJobManager::new());
@@ -119,6 +120,7 @@ impl WebServerHandle {
         let stop_bg = Arc::clone(&stop);
         let scans = Arc::new(ScanJobManager::new());
         let syncs = Arc::new(SyncJobManager::new());
+    syncs.load_persisted_pause(&db_path);
         let recovers = Arc::new(RecoverJobManager::new());
         let scrubs = Arc::new(ScrubJobManager::new());
         let dedupes = Arc::new(DedupeJobManager::new());
@@ -399,6 +401,38 @@ fn dispatch_request(
             let discovered = discover_system_disks(&existing);
             let json = serde_json::to_string(&discovered).unwrap_or_else(|_| "[]".into());
             let _ = request.respond(Response::from_string(json).with_header(hdr).with_header(clacks));
+        }
+        (Method::Post, "/api/files/locate") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let hdr = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            let parsed: Result<api::LocateFilesReq, _> = serde_json::from_str(&body);
+            match parsed {
+                Ok(req) => match api::locate_pool_files(db_path, &req.queries) {
+                    Ok(resp) => {
+                        let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                        let _ = request.respond(Response::from_string(json).with_header(hdr).with_header(clacks));
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "ok": false, "message": e }).to_string();
+                        let _ = request.respond(
+                            Response::from_string(json)
+                                .with_status_code(400)
+                                .with_header(hdr)
+                                .with_header(clacks),
+                        );
+                    }
+                },
+                Err(e) => {
+                    let json = serde_json::json!({ "ok": false, "message": e.to_string() }).to_string();
+                    let _ = request.respond(
+                        Response::from_string(json)
+                            .with_status_code(400)
+                            .with_header(hdr)
+                            .with_header(clacks),
+                    );
+                }
+            }
         }
         (Method::Post, path) if path.starts_with("/api/") => {
             let mut body = String::new();

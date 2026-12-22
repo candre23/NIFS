@@ -240,6 +240,213 @@ pub struct FsMkdirReq {
     pub path: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LocateFilesReq {
+    pub queries: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocatedFileMatch {
+    pub query: String,
+    pub disk_name: String,
+    pub device_path: Option<String>,
+    pub physical_path: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub state: String,
+    pub exists_on_disk: bool,
+    pub stripe_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiskMatchCount {
+    pub disk_name: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocateFilesResponse {
+    pub ok: bool,
+    pub matches: Vec<LocatedFileMatch>,
+    pub not_found: Vec<String>,
+    pub disk_summary: Vec<DiskMatchCount>,
+}
+
+/// Normalizes a user-pasted pool path (e.g. `Z:\Videos\Movies\Foo.mkv`,
+/// `\\192.168.1.250\Vault\Videos\Movies\Foo.mkv`, `/mnt/nifs/Vault/Videos/Foo.mkv`, or
+/// `Foo.mkv`) into candidate relative path strings to check on disk and in SQLite.
+fn normalize_locate_candidates(raw: &str) -> Vec<String> {
+    let s = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let norm = s.replace('\\', "/");
+    let mut cands: Vec<String> = Vec::new();
+    let mut push_uniq = |v: String| {
+        let trimmed = v.trim_start_matches('/').to_string();
+        if !trimmed.is_empty() && !cands.iter().any(|x| x.eq_ignore_ascii_case(&trimmed)) {
+            cands.push(trimmed);
+        }
+    };
+
+    // Strip UNC `//host/share/rest` -> try both `share/rest` and `rest`
+    if let Some(after_unc) = norm.strip_prefix("//") {
+        if let Some((_, after_host)) = after_unc.split_once('/') {
+            push_uniq(after_host.to_string());
+            if let Some((_, after_share)) = after_host.split_once('/') {
+                push_uniq(after_share.to_string());
+            }
+        }
+    } else if norm.len() >= 2 && norm.as_bytes()[1] == b':' && norm.as_bytes()[0].is_ascii_alphabetic() {
+        // Strip Windows drive letter `Z:/...`
+        let rest = norm[2..].trim_start_matches('/');
+        push_uniq(rest.to_string());
+    } else {
+        push_uniq(norm.clone());
+    }
+
+    // If user pasted a path from a mapped share like `Z:\Videos\...` where the pool root
+    // has a top-level folder (e.g. `Vault/Videos/...`), we'll also match by suffix in SQLite
+    // and check directly under each disk's data_root!
+    cands
+}
+
+pub fn locate_pool_files(db_path: &Path, queries: &[String]) -> Result<LocateFilesResponse, String> {
+    let pool = NifsPool::open(db_path).map_err(|e| e.to_string())?;
+    let disks = pool.db().list_disks().map_err(|e| e.to_string())?;
+    let health_by_disk = pool.db().list_all_disk_health().unwrap_or_default();
+    let disk_map: std::collections::HashMap<i64, &nifs_core::DiskRecord> =
+        disks.iter().map(|d| (d.disk_id, d)).collect();
+
+    let mut matches: Vec<LocatedFileMatch> = Vec::new();
+    let mut not_found: Vec<String> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<(String, i64, String)> =
+        std::collections::HashSet::new();
+
+    for raw_q in queries {
+        let q_trim = raw_q.trim();
+        if q_trim.is_empty() {
+            continue;
+        }
+        let cands = normalize_locate_candidates(q_trim);
+        if cands.is_empty() {
+            continue;
+        }
+
+        let mut found_for_q = false;
+
+        // 1. Check live on every pool disk for exact candidate paths (catches brand-new unsynced files too)
+        for cand in &cands {
+            for d in &disks {
+                let data_root = if d.data_root_rel.is_empty() {
+                    d.mount_path.clone()
+                } else {
+                    d.mount_path.join(&d.data_root_rel)
+                };
+                let full_p = data_root.join(cand);
+                if let Ok(meta) = std::fs::metadata(&full_p) {
+                    if meta.is_file() {
+                        let key = (q_trim.to_string(), d.disk_id, cand.to_ascii_lowercase());
+                        if seen_keys.insert(key) {
+                            // Look up DB record & stripe IDs if indexed
+                            let (state, stripe_ids) =
+                                pool.db().lookup_file_state_and_stripes(d.disk_id, cand);
+                            matches.push(LocatedFileMatch {
+                                query: q_trim.to_string(),
+                                disk_name: d.name.clone(),
+                                device_path: health_by_disk
+                                    .get(&d.disk_id)
+                                    .and_then(|h| h.device_path.clone()),
+                                physical_path: full_p.display().to_string(),
+                                rel_path: cand.clone(),
+                                size_bytes: meta.len(),
+                                state,
+                                exists_on_disk: true,
+                                stripe_ids,
+                            });
+                            found_for_q = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Query SQLite `files` table (exact match, suffix match for share-mapped paths like
+        //    `Z:\Videos\...` -> `Vault/Videos/...`, or filename substring search)
+        if !found_for_q {
+            for cand in &cands {
+                let rows = pool
+                    .db()
+                    .find_files_matching(cand, 50)
+                    .map_err(|e| e.to_string())?;
+                for (file_id, disk_id, rel_path, size_bytes, state) in rows {
+                    let Some(d) = disk_map.get(&disk_id) else {
+                        continue;
+                    };
+                    let key = (q_trim.to_string(), disk_id, rel_path.to_ascii_lowercase());
+                    if !seen_keys.insert(key) {
+                        continue;
+                    }
+                    let data_root = if d.data_root_rel.is_empty() {
+                        d.mount_path.clone()
+                    } else {
+                        d.mount_path.join(&d.data_root_rel)
+                    };
+                    let full_p = data_root.join(&rel_path);
+                    let exists = full_p.is_file();
+                    let stripe_ids = pool
+                        .db()
+                        .list_extents_with_stripe_for_file(file_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(_, sid)| sid)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    matches.push(LocatedFileMatch {
+                        query: q_trim.to_string(),
+                        disk_name: d.name.clone(),
+                        device_path: health_by_disk
+                            .get(&disk_id)
+                            .and_then(|h| h.device_path.clone()),
+                        physical_path: full_p.display().to_string(),
+                        rel_path,
+                        size_bytes,
+                        state,
+                        exists_on_disk: exists,
+                        stripe_ids,
+                    });
+                    found_for_q = true;
+                }
+                if found_for_q {
+                    break;
+                }
+            }
+        }
+
+        if !found_for_q {
+            not_found.push(q_trim.to_string());
+        }
+    }
+
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in &matches {
+        *counts.entry(m.disk_name.clone()).or_insert(0) += 1;
+    }
+    let mut disk_summary: Vec<DiskMatchCount> = counts
+        .into_iter()
+        .map(|(disk_name, count)| DiskMatchCount { disk_name, count })
+        .collect();
+    disk_summary.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.disk_name.cmp(&b.disk_name)));
+
+    Ok(LocateFilesResponse {
+        ok: true,
+        matches,
+        not_found,
+        disk_summary,
+    })
+}
+
 #[derive(Debug, Serialize)]
 pub struct FsBrowseEntry {
     pub name: String,
@@ -1392,14 +1599,14 @@ pub fn handle_post(
                 minutes: u64,
             }
             let req: PauseReq = serde_json::from_str(body).unwrap_or(PauseReq { minutes: 0 });
-            let msg = syncs.pause(req.minutes);
+            let msg = syncs.pause(db_path, req.minutes);
             if let Ok(pool) = NifsPool::open(db_path) {
                 pool.log_event("INFO", "SYNC", &msg);
             }
             Ok(msg)
         }
         "/api/actions/sync/resume" => {
-            let msg = syncs.resume();
+            let msg = syncs.resume(db_path);
             if let Ok(pool) = NifsPool::open(db_path) {
                 pool.log_event("INFO", "SYNC", &msg);
             }

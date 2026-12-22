@@ -1395,6 +1395,78 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Searches non-deleted indexed files by exact `rel_path`, `%/rel_path` suffix, or substring.
+    pub fn find_files_matching(
+        &self,
+        candidate: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, i64, String, u64, String)>> {
+        let suffix_pat = format!("%/{candidate}");
+        let like_pat = format!("%{candidate}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, disk_id, rel_path, size_bytes, state
+             FROM files
+             WHERE state != 'DELETED'
+               AND (LOWER(rel_path) = LOWER(?1)
+                    OR LOWER(rel_path) LIKE LOWER(?2)
+                    OR LOWER(rel_path) LIKE LOWER(?3))
+             ORDER BY CASE
+                        WHEN LOWER(rel_path) = LOWER(?1) THEN 0
+                        WHEN LOWER(rel_path) LIKE LOWER(?2) THEN 1
+                        ELSE 2
+                      END,
+                      rel_path
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![candidate, suffix_pat, like_pat, limit.max(1) as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Looks up a file's state and distinct parity `stripe_id`s on `disk_id` by case-insensitive `rel_path`.
+    pub fn lookup_file_state_and_stripes(
+        &self,
+        disk_id: i64,
+        rel_path: &str,
+    ) -> (String, Vec<i64>) {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT file_id, state FROM files WHERE disk_id = ?1 AND LOWER(rel_path) = LOWER(?2) LIMIT 1",
+                params![disk_id, rel_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        match row {
+            Some((fid, st)) => {
+                let sids = self
+                    .list_extents_with_stripe_for_file(fid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, sid)| sid)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                (st, sids)
+            }
+            None => ("UNSYNCED".to_string(), Vec::new()),
+        }
+    }
+
     /// Writes block hashes in bounded transactions (25,000 rows per batch) using a cached prepared
     /// statement so large 64 GiB stripes never hold the SQLite write lock long enough to starve
     /// concurrent Web UI / background writers.

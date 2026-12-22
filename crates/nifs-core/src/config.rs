@@ -199,6 +199,10 @@ pub struct PoolConfig {
     /// Automatic parity sync trigger settings (On Inactivity, Daily, Time Increment, or Manual).
     #[serde(default)]
     pub auto_sync: AutoSyncConfig,
+    /// Persisted parity sync pause deadline: `None` = not paused, `Some(0)` = paused until
+    /// manually resumed, `Some(unix_ts)` = paused until `unix_ts`. Survives restarts/reboots!
+    #[serde(default)]
+    pub sync_pause_until: Option<i64>,
     /// Relative top-level names/prefixes excluded from indexing.
     pub excludes: Vec<String>,
 }
@@ -252,6 +256,7 @@ impl PoolConfig {
             notifications: NotificationConfig::default(),
             db_backups: DbBackupConfig::default(),
             auto_sync: AutoSyncConfig::default(),
+            sync_pause_until: None,
             excludes: vec![
                 PARITY_DIR_NAME.to_string(),
                 META_DIR_NAME.to_string(),

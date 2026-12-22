@@ -571,6 +571,20 @@
           <button class="danger sm" type="button" onclick="restoreDbFromBackup()">Restore Database</button>
         </div>
       </div>
+
+      <div class="card" style="grid-column: 1 / -1;">
+        <div class="card-hdr">
+          <h3>Locate File on Physical Disk <span class="tip" title="Enter one or more pool paths (e.g. Z:\Videos\Movies\Alien.mkv, \\server\Vault\..., or a filename) — one per line — to see which physical disk(s) and parity stripe(s) hold them.">ⓘ</span></h3>
+        </div>
+        <div style="display:flex; gap:8px; align-items:flex-start; flex-wrap:wrap; margin-bottom:10px;">
+          <textarea id="locate-input" rows="2" class="mono" style="flex:1; min-width:280px; background:#0d1219; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px; font-size:12px; resize:vertical;" placeholder="Paste full pool path(s) or filename(s), one per line — e.g. Z:\Videos\Movies\Alien (1979).mkv"></textarea>
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <button class="primary" type="button" onclick="locatePoolFiles()">Locate</button>
+            <button class="sm" type="button" onclick="document.getElementById('locate-input').value=''; document.getElementById('locate-results').innerHTML='';">Clear</button>
+          </div>
+        </div>
+        <div id="locate-results"></div>
+      </div>
     </div>
   </div>
 
@@ -1328,6 +1342,61 @@ async function ackDiskHealth(name) {
   await postAction('/api/disks/health-ack', { disk_name: name }, `Acknowledging health warning on '${name}'...`);
   await refresh();
   openHealthWarnModal(name);
+}
+
+async function locatePoolFiles() {
+  const raw = (document.getElementById('locate-input').value || '');
+  const queries = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const out = document.getElementById('locate-results');
+  if (!queries.length) {
+    out.innerHTML = '<div style="color:var(--muted); font-size:12px;">Enter a pool path or filename above.</div>';
+    return;
+  }
+  out.innerHTML = '<div style="color:var(--muted); font-size:12px;">Searching pool disks &amp; index...</div>';
+  try {
+    const r = await fetch('/api/files/locate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ queries })
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      out.innerHTML = `<div style="color:var(--crit); font-size:12px;">${escHtml(d.message || 'Lookup failed')}</div>`;
+      return;
+    }
+    let html = '';
+    if (d.disk_summary && d.disk_summary.length) {
+      html += `<div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:10px; font-size:12px;">
+        <span style="color:var(--muted);">Files by Disk:</span>
+        ${d.disk_summary.map(x => `<span class="badge b-ok">${escHtml(x.disk_name)}: ${x.count}</span>`).join('')}
+      </div>`;
+    }
+    if (d.matches && d.matches.length) {
+      html += `<div style="max-height:320px; overflow-y:auto; border:1px solid var(--border); border-radius:6px;">
+        <table style="font-size:12px; margin:0;">
+          <thead><tr><th>Disk</th><th>Physical Path</th><th>Size</th><th>State / Stripes</th><th>On Disk</th></tr></thead>
+          <tbody>
+            ${d.matches.map(m => `<tr>
+              <td><strong>${escHtml(m.disk_name)}</strong>${m.device_path ? `<div class="mono" style="color:var(--muted); font-size:11px;">${escHtml(m.device_path)}</div>` : ''}</td>
+              <td class="mono" style="word-break:break-all;">${escHtml(m.physical_path)}</td>
+              <td class="mono" style="white-space:nowrap;">${fmtBytes(m.size_bytes)}</td>
+              <td class="mono" style="white-space:nowrap;">${escHtml(m.state)}${m.stripe_ids && m.stripe_ids.length ? ` (S:${m.stripe_ids.join(',')})` : ''}</td>
+              <td>${m.exists_on_disk ? '<span class="badge b-ok">Present</span>' : '<span class="badge b-crit">Missing</span>'}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`;
+    }
+    if (d.not_found && d.not_found.length) {
+      html += `<div style="margin-top:8px; color:var(--warn); font-size:12px;">Not found (${d.not_found.length}): ${d.not_found.map(x => `<span class="mono">${escHtml(x)}</span>`).join(', ')}</div>`;
+    }
+    if (!html) {
+      html = '<div style="color:var(--muted); font-size:12px;">No matching files found.</div>';
+    }
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = `<div style="color:var(--crit); font-size:12px;">Lookup error: ${escHtml(e)}</div>`;
+  }
 }
 
 async function saveDeviceOverride(name) {

@@ -2479,8 +2479,10 @@ pub fn spawn_auto_sync_scheduler(
             let idle_req = Duration::from_secs((pool_cfg.disk_idle_minutes as u64) * 60);
             let write_idle_ok = last_write_at.map_or(true, |lw| now.saturating_duration_since(lw) >= idle_req);
 
-            // 2. Automated Daily Rolling BLAKE3 Scrub (once every 24h when idle & no dirty stripes)
+            // 2. Automated Daily Rolling BLAKE3 Scrub (once every 24h when idle, NOT paused,
+            //    no live unsynced writes, and no dirty stripes)
             if !syncs.is_paused()
+                && !has_live_writes
                 && pool_cfg.daily_scrub_pct > 0.0
                 && write_idle_ok
                 && started_at.elapsed() >= Duration::from_secs(120)
@@ -2709,8 +2711,29 @@ impl SyncJobManager {
         }
     }
 
-    /// Pauses any active sync AND blocks new syncs for `minutes` (`0` = until manually resumed).
-    pub fn pause(&self, minutes: u64) -> String {
+    /// Restores any persisted `sync_pause_until` from the pool database so a user's
+    /// "Pause Sync" survives NIFS service restarts and server reboots.
+    pub fn load_persisted_pause(&self, db_path: &Path) {
+        if let Ok(pool) = NifsPool::open(db_path) {
+            if let Some(target) = pool.config().sync_pause_until {
+                if target == 0 {
+                    self.pause_until.store(0, Ordering::SeqCst);
+                } else if target > 0 {
+                    let now_ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|t| t.as_secs() as i64)
+                        .unwrap_or(0);
+                    if now_ts < target {
+                        self.pause_until.store(target, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pauses any active sync AND blocks new syncs for `minutes` (`0` = until manually resumed),
+    /// persisting the pause deadline in `PoolConfig` so restarts never silently un-pause syncs.
+    pub fn pause(&self, db_path: &Path, minutes: u64) -> String {
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|t| t.as_secs() as i64)
@@ -2721,6 +2744,11 @@ impl SyncJobManager {
             now_ts.saturating_add((minutes as i64) * 60)
         };
         self.pause_until.store(target, Ordering::SeqCst);
+        if let Ok(pool) = NifsPool::open(db_path) {
+            let mut cfg = pool.config().clone();
+            cfg.sync_pause_until = Some(target);
+            let _ = pool.db().save_config(&cfg);
+        }
         if minutes == 0 {
             "Parity syncs paused until manually resumed.".to_string()
         } else if minutes >= 60 && minutes % 60 == 0 {
@@ -2730,10 +2758,18 @@ impl SyncJobManager {
         }
     }
 
-    /// Immediately lifts any active pause (resuming a paused sync or re-allowing new syncs).
-    pub fn resume(&self) -> String {
+    /// Immediately lifts any active pause (resuming a paused sync or re-allowing new syncs)
+    /// and clears the persisted pause state from `PoolConfig`.
+    pub fn resume(&self, db_path: &Path) -> String {
         let was_paused = self.is_paused();
         self.pause_until.store(-1, Ordering::SeqCst);
+        if let Ok(pool) = NifsPool::open(db_path) {
+            let mut cfg = pool.config().clone();
+            if cfg.sync_pause_until.is_some() {
+                cfg.sync_pause_until = None;
+                let _ = pool.db().save_config(&cfg);
+            }
+        }
         if was_paused {
             if self.is_running() {
                 "Parity sync resumed.".to_string()

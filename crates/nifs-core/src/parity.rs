@@ -1498,6 +1498,7 @@ where
         }
         let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k + p);
         let mut bad_slots: Vec<usize> = Vec::new();
+        let mut stripe_block_has_unsynced_change = false;
 
         for slot in 0..(k + p) {
             let Some(ch) = by_slot.get(&slot) else {
@@ -1508,6 +1509,18 @@ where
             let disk = disks
                 .get(&ch.disk_id)
                 .ok_or_else(|| NifsError::Disk(format!("missing disk {}", ch.disk_id)))?;
+
+            // CRITICAL SAFETY GUARD: Before verifying or auto-healing a data block, check
+            // whether any file mapped into this block was legitimately modified (size or mtime
+            // changed) or deleted since the last parity sync. User/app edits awaiting Sync are
+            // NEVER bit-rot — auto-healing them would overwrite new data with stale parity!
+            if ch.kind == ChunkKind::Data {
+                let exts = chunk_extents.get(&ch.chunk_id).map(Vec::as_slice).unwrap_or(&[]);
+                if block_has_unsynced_file_change(disk, exts, &files_by_id, block_idx, block_size) {
+                    stripe_block_has_unsynced_change = true;
+                    break;
+                }
+            }
 
             let read_res = match ch.kind {
                 ChunkKind::Data => {
@@ -1536,7 +1549,13 @@ where
                         Ok(()) => Ok(buf),
                         Err(_) => {
                             parity_caches.remove(&slot);
-                            read_parity_chunk_block(&path, block_idx, block_size)
+                            retry_disk_io(disk, "read parity block during scrub", &path, || {
+                                let mut f = File::open(&path)?;
+                                f.seek(SeekFrom::Start(block_idx * block_size))?;
+                                let mut b = vec![0u8; block_size as usize];
+                                f.read_exact(&mut b)?;
+                                Ok(b)
+                            })
                         }
                     }
                 }
@@ -1554,17 +1573,38 @@ where
                     if expected_hash.map(|h| h == actual_hash).unwrap_or(true) {
                         shards.push(Some(buf));
                     } else {
+                        // Re-check file metadata in case a live edit happened mid-read
+                        if ch.kind == ChunkKind::Data {
+                            let exts = chunk_extents.get(&ch.chunk_id).map(Vec::as_slice).unwrap_or(&[]);
+                            if block_has_unsynced_file_change(disk, exts, &files_by_id, block_idx, block_size) {
+                                stripe_block_has_unsynced_change = true;
+                                break;
+                            }
+                        }
                         report.corrupt_blocks_found += 1;
                         bad_slots.push(slot);
                         shards.push(None);
                     }
                 }
-                Err(_) => {
-                    report.corrupt_blocks_found += 1;
-                    bad_slots.push(slot);
-                    shards.push(None);
+                Err(NifsError::FileChangedDuringSync(_)) => {
+                    // File was modified, renamed, deleted, or exclusively locked mid-scrub — NOT bit-rot!
+                    stripe_block_has_unsynced_change = true;
+                    break;
+                }
+                Err(e) => {
+                    // Propagate transient/hard disk errors (e.g. ERROR_NOT_READY os error 21) with
+                    // the disk name intact instead of treating an unreachable disk as bit-rot and
+                    // attempting an auto-heal write against it.
+                    return Err(e);
                 }
             }
+        }
+
+        if stripe_block_has_unsynced_change {
+            if (block_idx + 1) % 16 == 0 || block_idx + 1 == num_blocks {
+                on_block_progress(report, false);
+            }
+            continue;
         }
 
         if (block_idx + 1) % 16 == 0 || block_idx + 1 == num_blocks {
@@ -1615,6 +1655,10 @@ where
             match ch.kind {
                 ChunkKind::Data => {
                     let exts = chunk_extents.get(&ch.chunk_id).map(Vec::as_slice).unwrap_or(&[]);
+                    // Final safety check right before writing repaired bytes to disk
+                    if block_has_unsynced_file_change(disk, exts, &files_by_id, block_idx, block_size) {
+                        continue;
+                    }
                     write_data_chunk_block(
                         &disk.data_root_abs(),
                         exts,
@@ -1622,11 +1666,29 @@ where
                         block_idx,
                         block_size,
                         repaired,
-                    )?;
+                    )
+                    .map_err(|e| {
+                        NifsError::Disk(format!(
+                            "Disk '{}' ({}) failed writing healed data block {}: {}",
+                            disk.name,
+                            disk.mount_path.display(),
+                            block_idx,
+                            e
+                        ))
+                    })?;
                 }
                 ChunkKind::Parity => {
                     let path = parity_abs_path(disk, ch)?;
-                    write_parity_chunk_block(&path, block_idx, block_size, repaired)?;
+                    write_parity_chunk_block(&path, block_idx, block_size, repaired).map_err(|e| {
+                        NifsError::Disk(format!(
+                            "Disk '{}' ({}) failed writing healed parity block {} on '{}': {}",
+                            disk.name,
+                            disk.mount_path.display(),
+                            block_idx,
+                            path.display(),
+                            e
+                        ))
+                    })?;
                 }
             }
             report.blocks_healed += 1;
@@ -1634,6 +1696,59 @@ where
     }
 
     Ok(true)
+}
+
+/// Returns `true` if any file overlapping `block_idx` in `extents` has been deleted, resized,
+/// or modified (`mtime_ns` changed) since the last parity sync.
+///
+/// Used by `scrub_single_stripe` so legitimate user/app edits awaiting Sync are NEVER mistaken
+/// for silent bit-rot or overwritten with stale parity!
+fn block_has_unsynced_file_change(
+    disk: &DiskRecord,
+    extents: &[ExtentRecord],
+    files_by_id: &HashMap<i64, FileRecord>,
+    block_idx: u64,
+    block_size: u64,
+) -> bool {
+    let block_start = block_idx * block_size;
+    let block_end = block_start + block_size;
+    let start_idx = extents.partition_point(|e| e.chunk_offset + e.length_bytes <= block_start);
+    for ext in &extents[start_idx..] {
+        if ext.chunk_offset >= block_end {
+            break;
+        }
+        if ext.chunk_offset + ext.length_bytes <= block_start {
+            continue;
+        }
+        let Some(file_rec) = files_by_id.get(&ext.file_id) else {
+            return true;
+        };
+        if file_rec.state != crate::db::FileState::Clean {
+            return true;
+        }
+        let path = file_abs_path(disk, file_rec);
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                if meta.len() != file_rec.size_bytes {
+                    return true;
+                }
+                if file_rec.mtime_ns != 0 {
+                    let live_mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    if live_mtime != file_rec.mtime_ns {
+                        return true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => {}
+        }
+    }
+    false
 }
 
 /// Where reconstructed files should be written during recovery.

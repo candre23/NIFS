@@ -157,12 +157,14 @@ fn chaos_bit_rot_detection_and_auto_heal() {
 
     pool.sync().unwrap();
 
-    // Inject silent bit rot into a live user file on disk_00!
+    // Inject silent bit rot into a live user file on disk_00 (preserving mtime & size just like real platter bit-rot)!
     let victim = sim.disk_paths[0].2.join("photos/a.jpg");
     {
+        let orig_mtime = fs::metadata(&victim).unwrap().modified().unwrap();
         let mut f = OpenOptions::new().read(true).write(true).open(&victim).unwrap();
         f.seek(SeekFrom::Start(5_000)).unwrap();
         f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        f.set_modified(orig_mtime).unwrap();
     }
     assert_ne!(hash_file(&victim), orig_h0);
 
@@ -879,4 +881,57 @@ fn chaos_inplace_block_diff_and_tail_append_for_mkvpropedit() {
     let recovered = fs::read(rec_dir.join("movie.mkv")).unwrap();
     assert_eq!(recovered.len(), movie_bytes.len());
     assert_eq!(recovered, movie_bytes);
+}
+
+#[test]
+fn chaos_scrub_never_overwrites_unsynced_modified_or_deleted_files() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let sim = SimArray::new(5, false);
+    let pool = sim.init_pool(3, 1, 64 * 1024, 4 * 1024);
+    let mut rng = StdRng::seed_from_u64(4242);
+
+    let orig_h0 = sim.write_random_file(0, "Movies/edited.mkv", 16 * 1024, &mut rng);
+    let _orig_h1 = sim.write_random_file(1, "Movies/deleted.mp4", 16 * 1024, &mut rng);
+    let orig_h2 = sim.write_random_file(2, "Movies/untouched.mkv", 40 * 1024, &mut rng);
+    pool.sync().unwrap();
+
+    // 1. Modify Movies/edited.mkv in-place (simulating mkvpropedit updating Block 0 + appending artwork)
+    //    WITHOUT syncing, and delete Movies/deleted.mp4 WITHOUT syncing!
+    let edited_path = sim.disk_paths[0].2.join("Movies/edited.mkv");
+    let deleted_path = sim.disk_paths[1].2.join("Movies/deleted.mp4");
+    {
+        let mut f = OpenOptions::new().read(true).write(true).open(&edited_path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&[0xAB; 256]).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(&[0xCD; 2048]).unwrap();
+    }
+    let expected_edited_bytes = fs::read(&edited_path).unwrap();
+    assert_ne!(hash_file(&edited_path), orig_h0);
+    fs::remove_file(&deleted_path).unwrap();
+
+    // 2. Run scrub WITH auto_heal = true -> MUST NOT touch edited.mkv or resurrect deleted.mp4!
+    let rep = pool.scrub(true).unwrap();
+    assert_eq!(rep.corrupt_blocks_found, 0, "unsynced user edits/deletes must NEVER be counted as bit-rot");
+    assert_eq!(rep.blocks_healed, 0, "unsynced user edits/deletes must NEVER be auto-healed");
+    assert_eq!(fs::read(&edited_path).unwrap(), expected_edited_bytes, "edited.mkv must remain intact");
+    assert!(!deleted_path.exists(), "deleted.mp4 must stay deleted");
+
+    // 3. Inject real silent bit-rot into untouched.mkv at block 8 (past edited/deleted extents,
+    //    preserving mtime & size) -> scrub MUST detect and heal it!
+    let untouched_path = sim.disk_paths[2].2.join("Movies/untouched.mkv");
+    {
+        let orig_mtime = fs::metadata(&untouched_path).unwrap().modified().unwrap();
+        let mut f = OpenOptions::new().read(true).write(true).open(&untouched_path).unwrap();
+        f.seek(SeekFrom::Start(34_000)).unwrap();
+        f.write_all(&[0xFF, 0x00, 0xAA, 0x55]).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+    }
+    assert_ne!(hash_file(&untouched_path), orig_h2);
+    // Note: block 2 of untouched.mkv doesn't overlap edited/deleted blocks in this stripe, so heal works!
+    let heal = pool.scrub(true).unwrap();
+    assert_eq!(heal.corrupt_blocks_found, 1);
+    assert_eq!(heal.blocks_healed, 1);
+    assert_eq!(hash_file(&untouched_path), orig_h2);
 }
